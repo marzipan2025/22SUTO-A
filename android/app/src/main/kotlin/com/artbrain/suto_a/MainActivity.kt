@@ -10,6 +10,7 @@ import android.provider.OpenableColumns
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import org.mozilla.universalchardet.UniversalDetector
 import androidx.core.content.FileProvider
 import java.io.File
 import io.flutter.embedding.android.FlutterActivity
@@ -455,21 +456,127 @@ class MainActivity : FlutterActivity() {
 
     /** 한글 문서는 UTF-8이 아닌 경우가 흔해서 차례로 시도한다 */
     private fun decodeBestEffort(bytes: ByteArray): String {
-        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
-            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        if (bytes.isEmpty()) return ""
+
+        // 1) 파일이 스스로 밝힌 표(BOM). 더 볼 것이 없다.
+        bomCharset(bytes)?.let { (charset, skip) ->
+            return String(bytes, skip, bytes.size - skip, charset)
         }
-        for (enc in ENCODINGS) {
-            try {
-                val decoder = Charset.forName(enc).newDecoder()
-                decoder.onMalformedInput(CodingErrorAction.REPORT)
-                decoder.onUnmappableCharacter(CodingErrorAction.REPORT)
-                return decoder.decode(ByteBuffer.wrap(bytes)).toString()
-            } catch (_: Exception) {
-                continue
+
+        // 2) UTF-8 로 흠 없이 풀리면 UTF-8 이다. 요즘 글은 대개 여기서 끝난다.
+        decodeStrict(bytes, Charsets.UTF_8)?.let { if (looksReadable(it)) return it }
+
+        // 3) 표 없는 UTF-16.
+        //
+        // 감지기는 UTF-16 을 **표(BOM)로만** 가린다. 표 없이 온 파일은 알아보지
+        // 못하고, 그 바이트가 옛 한글 인코딩 문법도 통과해 버려 엉뚱한 글자가 된다.
+        // 한 바이트 인코딩에는 NUL 이 나올 일이 없으므로, NUL 이 어느 자리에
+        // 몰려 있는지를 보면 바이트 차례를 알 수 있다.
+        utf16WithoutBom(bytes)?.let { charset ->
+            val text = runCatching { String(bytes, charset) }.getOrNull()
+            if (text != null && looksReadable(text)) return text
+        }
+
+        // 4) 글자 쓰임새를 보고 알아맞힌다.
+        //
+        // **문법만 보면 안 된다.** 문법에 맞나만 따지면 일본어 Shift_JIS 바이트가
+        // MS949 문법도 통과해서 '륺궼귏궬' 같은 한글로 조용히 읽힌다. 어느 쪽이
+        // 더 그럴듯한 글인지는 문법이 아니라 글자 쓰임새가 말해 준다.
+        try {
+            val detector = UniversalDetector(null)
+            detector.handleData(bytes, 0, bytes.size)
+            detector.dataEnd()
+            val guess: String? = detector.detectedCharset
+            if (guess != null) {
+                val charset = runCatching { Charset.forName(guess) }.getOrNull()
+                val text = charset?.let { runCatching { String(bytes, it) }.getOrNull() }
+                if (text != null && looksReadable(text)) return text
             }
+        } catch (_: Exception) {
+            // 감지기가 넘어져도 아래 갈래가 남아 있다
         }
+
+        // 5) 한국어 옛 인코딩을 차례로 걸어 본다
+        for (name in FALLBACK_ENCODINGS) {
+            val charset = runCatching { Charset.forName(name) }.getOrNull() ?: continue
+            decodeStrict(bytes, charset)?.let { if (looksReadable(it)) return it }
+        }
+
         // 그래도 안 되면 읽을 수 없는 글자는 버리고 진행
         return String(bytes, Charsets.UTF_8)
+    }
+
+    /**
+     * 표 없이 온 UTF-16 인가. 맞으면 바이트 차례(LE/BE)까지 돌려준다.
+     *
+     * 글자 하나가 두 바이트라 한쪽은 자주 비는데(NUL), 그 빈자리가 홀수 칸에
+     * 몰리면 낮은 바이트가 먼저 온 것이고(LE) 짝수 칸에 몰리면 그 반대다.
+     * 한 바이트 인코딩에는 NUL 이 아예 나오지 않으므로 헷갈릴 일이 없다.
+     */
+    private fun utf16WithoutBom(bytes: ByteArray): Charset? {
+        val n = minOf(bytes.size, UTF16_PROBE)
+        if (n < 4) return null
+        var even = 0
+        var odd = 0
+        for (i in 0 until n) {
+            if (bytes[i] != 0.toByte()) continue
+            if (i % 2 == 0) even++ else odd++
+        }
+        // NUL 이 한 줌도 안 되면 두 바이트 글자가 아니다
+        if ((even + odd) * 10 < n) return null
+        return when {
+            odd > even * 4 -> Charsets.UTF_16LE
+            even > odd * 4 -> Charsets.UTF_16BE
+            else -> null
+        }
+    }
+
+    /** 파일 맨 앞의 표(BOM) — 인코딩과 건너뛸 길이. UTF-32 를 UTF-16 보다 먼저 본다
+     *  (UTF-32LE 의 표 `FF FE 00 00` 는 UTF-16LE 의 표로도 읽히기 때문이다). */
+    private fun bomCharset(b: ByteArray): Pair<Charset, Int>? {
+        fun at(i: Int, v: Int) = b.size > i && b[i] == v.toByte()
+        return when {
+            at(0, 0xEF) && at(1, 0xBB) && at(2, 0xBF) -> Charsets.UTF_8 to 3
+            at(0, 0xFF) && at(1, 0xFE) && at(2, 0x00) && at(3, 0x00) ->
+                Charset.forName("UTF-32LE") to 4
+            at(0, 0x00) && at(1, 0x00) && at(2, 0xFE) && at(3, 0xFF) ->
+                Charset.forName("UTF-32BE") to 4
+            at(0, 0xFF) && at(1, 0xFE) -> Charsets.UTF_16LE to 2
+            at(0, 0xFE) && at(1, 0xFF) -> Charsets.UTF_16BE to 2
+            else -> null
+        }
+    }
+
+    /** 한 바이트라도 어긋나면 null. "그럭저럭 풀렸다" 를 성공으로 치지 않는다. */
+    private fun decodeStrict(bytes: ByteArray, charset: Charset): String? = try {
+        charset.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes))
+            .toString()
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * 사람이 읽을 수 있는 글로 보이나.
+     *
+     * 감지기도 틀리고, 어떤 인코딩(windows-1252 같은)은 아무 바이트나 다 받아
+     * 주므로 "풀렸다" 는 것만으로는 맞았다는 뜻이 못 된다. 풀어 놓은 것을 한 번
+     * 더 봐야 깨진 글이 조용히 목록에 실리지 않는다.
+     *
+     * NUL 은 그 자리에서 틀렸다는 뜻이다 — UTF-16 을 한 바이트 인코딩으로 읽으면
+     * 글자마다 NUL 이 남는다.
+     */
+    private fun looksReadable(text: String): Boolean {
+        if (text.isEmpty()) return false
+        var odd = 0
+        for (ch in text) {
+            if (ch == '\uFFFD' || ch == '\u0000') return false
+            if (ch < ' ' && ch != '\n' && ch != '\r' && ch != '\t') odd++
+            else if (ch in '\uE000'..'\uF8FF') odd++ // 뜻이 정해지지 않은 자리
+        }
+        return odd * ODD_LIMIT <= text.length
     }
 
     private fun readDocx(uri: Uri): String {
@@ -591,7 +698,14 @@ class MainActivity : FlutterActivity() {
         private const val MIME_DOCX =
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         private const val WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-        private val ENCODINGS = listOf("UTF-8", "MS949", "EUC-KR", "UTF-16")
+        /** 감지기가 아무 말도 못 할 때 마지막으로 걸어 보는 것들 */
+        private val FALLBACK_ENCODINGS = listOf("MS949", "EUC-KR", "UTF-16")
+
+        /** 이상한 글자가 이 분의 일을 넘으면 잘못 푼 것으로 본다 */
+        private const val ODD_LIMIT = 20
+
+        /** 표 없는 UTF-16 인지 보려고 앞에서 훑는 바이트 수 */
+        private const val UTF16_PROBE = 4096
         private const val MAX_CHARS = 300_000 // 너무 큰 파일은 잘라서 앱이 멈추지 않게 한다
     }
 }

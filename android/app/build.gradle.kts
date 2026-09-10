@@ -71,6 +71,12 @@ dependencies {
     // application/pdf 하나만 돌려준다). 그래서 문서를 가져오는 길의 마지막 한 칸이
     // 이것이다. 덤으로 여느 PDF 도 읽을 수 있게 된다.
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+
+    // 글의 인코딩을 알아맞힌다 (모질라 universalchardet 의 자바 판, 200KB 남짓).
+    //
+    // 안드로이드에 들어 있는 ICU 로 하려 했으나 `android.icu.text` 에 감지기가
+    // 공개돼 있지 않다 — Collator·BreakIterator 는 있어도 CharsetDetector 는 없다.
+    implementation("com.github.albfernandez:juniversalchardet:2.4.0")
 }
 
 kotlin {

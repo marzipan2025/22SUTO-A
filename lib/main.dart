@@ -220,6 +220,9 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
 
   /// 이름만 세워 두고 글을 기다리는 칸
   String? _pendingDocId;
+
+  /// 원본이 바뀌었나 묻는 중
+  bool _syncing = false;
   Timer? _pickWatchdog;
 
   // ---- 음성 모델 (Supertonic 3) ----
@@ -1497,7 +1500,8 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
   }
 
   /// 대기 칸을 진짜 글로 갈아 끼운다
-  void _fillDocument(String text, String name, {String? note, int? chars}) {
+  void _fillDocument(String text, String name,
+      {String? note, int? chars, String? uri, int modified = 0, int size = 0}) {
     final id = _pendingDocId;
     _pendingDocId = null;
     final filled = SourceItem(
@@ -1506,6 +1510,9 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
       text: composeHangul(text),
       fileName: composeHangul(name),
       addedAt: DateTime.now(),
+      uri: uri,
+      sourceModified: modified,
+      sourceSize: size,
     );
     setState(() {
       final at = id == null ? -1 : _sources.indexWhere((s) => s.id == id);
@@ -1546,6 +1553,131 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
         curve: Curves.easeOut,
       );
     });
+  }
+
+  /// 지금 읽고 있는 글 중 **원본을 다시 물을 수 있는 것**.
+  /// 자리표(uri)가 없으면 — 붙여넣은 글이거나 권한을 못 붙인 파일이면 — null.
+  SourceItem? get _syncSource {
+    final id = _engine.sourceId;
+    if (id == null) return null;
+    for (final s in _sources) {
+      if (s.id == id) return (s.uri?.isNotEmpty ?? false) ? s : null;
+    }
+    return null;
+  }
+
+  /// 원본이 바뀌었는지 묻고, 바뀌었으면 새로 가져온다.
+  ///
+  /// 묻는 것은 겉(고친 때·크기)뿐이라 값이 거의 들지 않는다. 글을 실제로
+  /// 받아 오는 것은 사람이 그러라고 한 뒤다.
+  Future<void> _syncDocument() async {
+    final source = _syncSource;
+    if (source == null || _syncing) return;
+    setState(() => _syncing = true);
+    try {
+      final info = await _fileCall('documentInfo', source.uri!);
+      if (info['ok'] != true) {
+        await _noticeDialog(
+          title: 'NO ORIGINAL',
+          body: info['gone'] == true
+              ? 'The original cannot be reached. It may have been deleted, '
+                  'moved, or this app no longer has access to it.'
+              : (info['error']?.toString() ?? 'Cannot reach the original.'),
+        );
+        return;
+      }
+      final modified = (info['modified'] as num?)?.toInt() ?? 0;
+      final size = (info['size'] as num?)?.toInt() ?? 0;
+      if (modified == source.sourceModified && size == source.sourceSize) {
+        await _noticeDialog(
+          title: 'UP TO DATE',
+          body: 'The original has not changed since you brought it in.',
+        );
+        return;
+      }
+
+      final ok = await _confirmDialog(
+        title: 'NEW VERSION',
+        confirm: 'UPDATE',
+        // 되돌릴 수 없는 자리가 아니다 — 글을 새로 가져올 뿐이다
+        confirmColor: kYellow,
+        confirmInk: kOnLight,
+        body: Text(
+          byWord('The original has changed since you brought it in. '
+              'Get the new text? Where you left off is kept.'),
+          style: _dialogBody,
+        ),
+      );
+      if (ok != true) return;
+
+      final fresh = await _fileCall('refreshDocument', source.uri!);
+      if (fresh['ok'] != true) {
+        await _noticeDialog(
+          title: 'NO ORIGINAL',
+          body: fresh['gone'] == true
+              ? 'The original cannot be reached any more.'
+              : (fresh['error']?.toString() ?? 'Cannot read the original.'),
+        );
+        return;
+      }
+      await _applyRefresh(source, fresh);
+    } catch (e) {
+      logger.e('document sync failed', error: e);
+      await _noticeDialog(
+        title: 'NO ORIGINAL',
+        body: 'Cannot reach the original right now.',
+      );
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+    }
+  }
+
+  Future<Map<String, Object?>> _fileCall(String method, String uri) async {
+    final raw = await _fileMethod
+        .invokeMethod<Map<Object?, Object?>>(method, {'uri': uri});
+    return (raw ?? const <Object?, Object?>{})
+        .map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  /// 새로 받아 온 글로 갈아 끼운다. 읽던 자리는 새 글에서 다시 찾는다.
+  Future<void> _applyRefresh(SourceItem old, Map<String, Object?> fresh) async {
+    final text = composeHangul(fresh['text']?.toString() ?? '');
+    if (text.trim().isEmpty) {
+      _showToast('Nothing to read in this file');
+      return;
+    }
+    final at = relocateIndex(
+      oldText: old.text,
+      newText: text,
+      lastIndex: old.lastIndex,
+      langChoice: _settings.lang,
+    );
+    final item = SourceItem(
+      id: old.id,
+      kind: SourceKind.file,
+      text: text,
+      fileName: composeHangul(fresh['name']?.toString() ?? old.label),
+      addedAt: old.addedAt,
+      lastIndex: at,
+      uri: old.uri,
+      sourceModified: (fresh['modified'] as num?)?.toInt() ?? 0,
+      sourceSize: (fresh['size'] as num?)?.toInt() ?? 0,
+    );
+
+    setState(() {
+      final i = _sources.indexWhere((s) => s.id == old.id);
+      if (i >= 0) _sources[i] = item;
+    });
+    await saveSources(_sources);
+
+    // 읽던 글이면 새 글로 다시 세운다. 자리는 위에서 찾아 둔 그 문장이다.
+    if (_engine.sourceId == item.id) {
+      _extentCache.clear();
+      await _engine.start(text, sourceId: item.id, resumeIndex: at);
+      _jumpToCurrent();
+    }
+    unawaited(_refreshMade());
+    _showToast('Updated · ${fresh['chars'] ?? text.length} characters');
   }
 
   Future<void> _pasteFromClipboard() async {
@@ -1669,7 +1801,16 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
       final note = map['note']?.toString() ?? '';
       // 경로가 아니라 뽑아낸 글을 그대로 저장한다 (원본이 사라져도 남도록).
       // 세워 둔 칸이 있으면 그 자리를 채운다.
-      _fillDocument(text, name, note: note, chars: chars);
+      _fillDocument(
+        text,
+        name,
+        note: note,
+        chars: chars,
+        // 자리표를 함께 둔다 — 나중에 원본이 바뀌었나 물으려고
+        uri: map['uri']?.toString(),
+        modified: (map['modified'] as num?)?.toInt() ?? 0,
+        size: (map['size'] as num?)?.toInt() ?? 0,
+      );
     } catch (e) {
       // 예외 원문은 로그로만 남긴다 — 토스트에 띄우면 화면을 뒤덮는다
       logger.e('file pick error', error: e);
@@ -1971,10 +2112,14 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
   ///
   /// 시트 안에서 부를 때도 시트를 겹치지 않고 팝업으로 띄운다 — 겹치면
   /// 어느 쪽 단추인지 헷갈린다.
+  /// [confirmColor] 는 기본이 붉은색이다 — 되돌릴 수 없는 자리를 위한 것.
+  /// 새 글 가져오기처럼 되돌릴 수 있는 물음은 노랑으로 묻는다.
   Future<bool> _confirmDialog({
     required String title,
     required Widget body,
     required String confirm,
+    Color confirmColor = kRed,
+    Color confirmInk = Colors.white,
   }) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -2004,8 +2149,8 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
                 Expanded(
                   flex: 6,
                   child: _sheetButton(confirm,
-                      color: kRed,
-                      labelColor: Colors.white,
+                      color: confirmColor,
+                      labelColor: confirmInk,
                       onTap: () => Navigator.pop(ctx, true)),
                 ),
               ]),
@@ -2015,6 +2160,38 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
       ),
     );
     return ok == true;
+  }
+
+  /// 묻지 않고 알리기만 하는 팝업. 단추가 하나뿐이다.
+  ///
+  /// 토스트는 스쳐 지나가므로, 눌러서 물어본 것에 대한 답으로는 약하다.
+  /// 사람이 물었으면 답은 그 자리에 서 있어야 한다.
+  Future<void> _noticeDialog({required String title, required String body}) {
+    return showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: kSteel,
+        shape: const PixelBorder(unit: 5),
+        insetPadding: const EdgeInsets.symmetric(horizontal: 28),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 22, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(title,
+                  style: displayStyle(
+                      size: 15, color: kYellow, letterSpacing: 1.8)),
+              const SizedBox(height: 16),
+              Text(byWord(body), style: _dialogBody),
+              const SizedBox(height: 22),
+              _sheetButton('OK',
+                  color: kSlate, onTap: () => Navigator.pop(ctx)),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   /// 팝업 본문에 쓰는 글자 모양
@@ -2059,6 +2236,11 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
           _pickLoop + Settings.voices.indexOf(_sheet.voice).clamp(0, 9),
       viewportFraction: _pickLayout().step / sheetWidth,
     );
+    // 시트가 어느 화면에서 열렸나. 여는 순간에 정해 두고 그대로 쓴다 —
+    // 시트가 떠 있는 동안 뒤 화면이 바뀌어 칸이 사라지면 안 된다.
+    final fromDetail = _showList;
+    final syncable = fromDetail && _syncSource != null;
+
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: kSteel,
@@ -2117,18 +2299,42 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
                 // QUALITY 와 구분선 사이 18 + 4. 여기를 벌리면 줄과 그 아래
                 // 칸들이 통째로 4dp 내려간다 — 줄 아래의 간격은 그대로 둔 채
                 // 덩어리째 옮기는 자리다.
-                const SizedBox(height: 22),
-                Container(height: 2, color: kLine),
                 // 줄 아래 칸들은 3dp 더 내려 선다 — 줄에 붙어 보였다.
                 //
                 // REMAKE 는 여기에 2dp 를 더 준다. 그 아래에 서는 것이 글줄이
                 // 아니라 단추 두 개라 덩어리가 무겁고, 설정과 같은 간격으로
                 // 두면 줄에 더 붙어 보인다.
-                SizedBox(height: footer != null ? 21 : 19),
-                // 둘 다 짧아서 나란히 놓아도 넉넉하다
-                if (footer != null)
-                  footer(ctx)
+                if (footer != null) ...[
+                  const SizedBox(height: 22),
+                  Container(height: 2, color: kLine),
+                  const SizedBox(height: 21),
+                  footer(ctx),
+                ]
+                // 상세 화면에서 연 설정은 **지금 듣는 그 글**에 대한 것만 둔다.
+                //
+                // 용량·라이선스·새 판은 앱에 대한 것이라 첫 화면의 설정에 있다.
+                // 여기까지 들고 오면 시트가 길어지기만 하고, 문장을 보다 잠깐
+                // 들른 자리에서 읽을 것도 아니다.
+                else if (fromDetail) ...[
+                  if (syncable) ...[
+                    const SizedBox(height: 22),
+                    Container(height: 2, color: kLine),
+                    const SizedBox(height: 19),
+                    _sheetButton(
+                      'FILE UPDATE',
+                      color: kYellow,
+                      onTap: () {
+                        // 묻는 팝업이 시트에 가리지 않게 먼저 걷는다
+                        Navigator.pop(ctx);
+                        unawaited(_syncDocument());
+                      },
+                    ),
+                  ],
+                ]
                 else ...[
+                  const SizedBox(height: 22),
+                  Container(height: 2, color: kLine),
+                  const SizedBox(height: 19),
                   // 나란히 놓으면 둘 다 폭이 좁아 값이 구겨진다.
                   // 위아래로 두고 각자 한 줄을 온전히 쓴다.
                   _voiceRow(setSheet),
@@ -2419,11 +2625,15 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
               child:
                   Text('OPENING', style: displayStyle(size: 12, color: kSlate)),
             ),
-          // 설정 — 화면 오른쪽 끝에 붙는다
+          // 설정 — 화면 오른쪽 끝에 붙는다.
+          //
+          // 상세 화면의 것은 가라앉은 초록으로 그린다. 같은 그림이지만 담긴
+          // 것이 다르다 — 여기 설정은 지금 듣는 그 글에 대한 것뿐이다.
           _pixelTap(
             onTap: _openSettings,
             padding: _headerRightPad,
-            child: const PixelIcon(kGlyphSettings, cell: 4, color: kYellow),
+            child: PixelIcon(kGlyphSettings,
+                cell: 4, color: _showList ? kOnSteel : kYellow),
           ),
         ],
       ),

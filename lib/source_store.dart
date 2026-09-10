@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
 import 'package:suto_a/helper.dart';
+import 'package:suto_a/sentence_splitter.dart';
 
 /// 소스가 어디서 왔는지
 enum SourceKind {
@@ -25,6 +26,9 @@ class SourceItem {
     this.lastIndex = 0,
     this.lastFilePath,
     this.loading = false,
+    this.uri,
+    this.sourceModified = 0,
+    this.sourceSize = 0,
   });
 
   final String id;
@@ -39,6 +43,19 @@ class SourceItem {
   /// 그 문장의 음성 파일 경로.
   /// 앱을 다시 켰을 때 이 한 개만 남기고 나머지 대기열은 지운다.
   String? lastFilePath;
+
+  /// 이 글을 가져온 원본을 가리키는 자리표.
+  ///
+  /// 글은 통째로 들고 있지만(원본이 사라져도 읽을 수 있게), 이 자리표를 함께
+  /// 두면 나중에 "원본이 바뀌었나" 물을 수 있다. 고를 때 지속 권한을 붙여
+  /// 두므로 앱을 껐다 켜도 살아 있다. 붙이지 못했으면 null 이고, 그때는
+  /// 갱신 단추가 뜨지 않는다.
+  final String? uri;
+
+  /// 가져올 때 원본이 밝힌 '마지막으로 고친 때'와 크기.
+  /// 다시 물어 이 둘과 견주는 것으로 바뀌었는지 안다 — 글을 받아 볼 것 없이.
+  final int sourceModified;
+  final int sourceSize;
 
   /// 글은 아직 오는 중이고 이름만 아는 상태.
   ///
@@ -65,6 +82,9 @@ class SourceItem {
         'addedAt': addedAt.toIso8601String(),
         'lastIndex': lastIndex,
         'lastFilePath': lastFilePath,
+        'uri': uri,
+        'sourceModified': sourceModified,
+        'sourceSize': sourceSize,
       };
 
   static SourceItem? fromJson(Map<String, Object?> j) {
@@ -79,6 +99,9 @@ class SourceItem {
           DateTime.tryParse(j['addedAt']?.toString() ?? '') ?? DateTime.now(),
       lastIndex: (j['lastIndex'] as num?)?.toInt() ?? 0,
       lastFilePath: j['lastFilePath']?.toString(),
+      uri: j['uri']?.toString(),
+      sourceModified: (j['sourceModified'] as num?)?.toInt() ?? 0,
+      sourceSize: (j['sourceSize'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -116,4 +139,51 @@ Future<void> saveSources(List<SourceItem> items) async {
   } catch (e, st) {
     logger.e('소스 목록 저장 실패', error: e, stackTrace: st);
   }
+}
+
+/// 원본이 바뀐 뒤, 읽던 자리를 새 글에서 다시 찾는다.
+///
+/// 문장 번호는 글이 조금만 바뀌어도 밀린다. 그대로 두면 엉뚱한 데서 이어
+/// 읽으므로 **읽고 있던 그 문장**을 새 목록에서 찾아 그리로 옮긴다.
+///
+/// 뒤에만 덧붙은 글(챕터가 늘어나는 글)은 앞이 그대로라 번호도 그대로다 —
+/// 가장 흔한 경우가 가장 값싸게 끝난다.
+int relocateIndex({
+  required String oldText,
+  required String newText,
+  required int lastIndex,
+  required String langChoice,
+}) {
+  final newUnits = unitsOf(newText, langChoice);
+  if (newUnits.isEmpty) return 0;
+  if (lastIndex <= 0) return 0;
+
+  final oldUnits = unitsOf(oldText, langChoice);
+  var common = 0;
+  while (common < oldUnits.length &&
+      common < newUnits.length &&
+      oldUnits[common] == newUnits[common]) {
+    common++;
+  }
+  // 바뀐 데보다 앞에 있었으면 번호가 그대로다
+  if (lastIndex < common) return lastIndex;
+
+  // 읽고 있던 문장이 새 글 어딘가에 그대로 있으면 그 자리로
+  if (lastIndex < oldUnits.length) {
+    final found = newUnits.indexOf(oldUnits[lastIndex], common);
+    if (found >= 0) return found;
+  }
+  // 못 찾으면 바뀌기 시작한 자리에서 다시 듣는다
+  return common.clamp(0, newUnits.length - 1);
+}
+
+/// 재생기와 **같은 방식으로** 문장을 나눈다.
+/// 다르게 나누면 여기서 찾은 번호가 재생기에서 어긋난다.
+List<String> unitsOf(String text, String langChoice) {
+  final cleaned = cleanText(text).trim();
+  if (cleaned.isEmpty) return const [];
+  final lang = (langChoice == 'auto' || langChoice == 'na')
+      ? detectLang(cleaned)
+      : langChoice;
+  return splitUnits(cleaned, lang);
 }

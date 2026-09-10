@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -190,6 +191,50 @@ class MainActivity : FlutterActivity() {
         fileChannel = MethodChannel(messenger, fileChannelName)
         fileChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
+                // 원본이 바뀌었나. 글은 받아 오지 않고 겉만 묻는다 — 빠르고 값이 없다.
+                "documentInfo" -> {
+                    val uri = call.argument<String>("uri")?.let(Uri::parse)
+                    val meta = uri?.let { documentMeta(it) }
+                    if (meta == null) {
+                        // 원본이 지워졌거나 옮겨졌거나 권한이 풀렸다
+                        result.success(mapOf("ok" to false, "gone" to true))
+                    } else {
+                        result.success(
+                            mapOf(
+                                "ok" to true,
+                                "name" to meta.name,
+                                "modified" to meta.modified,
+                                "size" to meta.size,
+                            )
+                        )
+                    }
+                }
+
+                // 원본에서 글을 다시 뽑아 온다
+                "refreshDocument" -> {
+                    val uri = call.argument<String>("uri")?.let(Uri::parse)
+                    if (uri == null) {
+                        result.success(mapOf("ok" to false, "error" to "No document"))
+                    } else {
+                        Thread {
+                            val meta = documentMeta(uri)
+                            val response = if (meta == null) {
+                                mapOf("ok" to false, "gone" to true)
+                            } else {
+                                try {
+                                    extractDocument(uri, meta.name) +
+                                        mapOf("modified" to meta.modified, "size" to meta.size)
+                                } catch (e: DocError) {
+                                    mapOf("ok" to false, "error" to (e.message ?: "Cannot read this file"))
+                                } catch (e: Exception) {
+                                    mapOf("ok" to false, "error" to "Cannot read this file")
+                                }
+                            }
+                            runOnUiThread { result.success(response) }
+                        }.start()
+                    }
+                }
+
                 "pickDocument" -> {
                     if (pendingFileResult != null) {
                         result.success(mapOf("ok" to false, "error" to "The file picker is already open"))
@@ -291,13 +336,29 @@ class MainActivity : FlutterActivity() {
         // 압축 풀기·XML 파싱은 짧아도 메인 스레드를 막지 않도록 별도 스레드에서 처리.
         // 구글 문서는 드라이브에서 받아 오느라 몇 초가 걸리므로, 이름을 먼저
         // 알려 화면에 칸이 서게 한다.
+        // 나중에 "바뀌었나" 물으려면 이 문서를 다시 열 수 있어야 한다.
+        // 고른 순간의 권한은 앱을 끄면 사라지므로 여기서 붙들어 둔다 —
+        // 드라이브 문서에도 붙는다(2026-09 확인).
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: Exception) {
+            // 붙들지 못해도 이번 가져오기는 그대로 된다. 갱신 단추만 뜨지 않는다.
+        }
+
         Thread {
-            val name = queryDisplayName(uri) ?: "Document"
+            val meta = documentMeta(uri)
+            val name = meta?.name ?: "Document"
             runOnUiThread {
                 fileChannel?.invokeMethod("documentPicked", mapOf("name" to name))
             }
             val response = try {
-                extractDocument(uri, name)
+                extractDocument(uri, name) + mapOf(
+                    "uri" to uri.toString(),
+                    "modified" to (meta?.modified ?: 0L),
+                    "size" to (meta?.size ?: 0L),
+                )
             } catch (e: DocError) {
                 mapOf("ok" to false, "error" to (e.message ?: "Cannot read this file"))
             } catch (e: Exception) {
@@ -403,19 +464,40 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun queryDisplayName(uri: Uri): String? {
-        var name: String? = null
-        try {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) name = cursor.getString(idx)
+    /** 원본이 스스로 밝히는 것들 — 이름, 마지막으로 고친 때, 크기 */
+    private class DocMeta(val name: String, val modified: Long, val size: Long)
+
+    /**
+     * 원본의 겉을 묻는다. 글은 받아 오지 않으므로 값이 거의 들지 않는다.
+     *
+     * null 이면 물을 수 없다는 뜻이다 — 지워졌거나, 옮겨졌거나, 권한이 풀렸다.
+     */
+    private fun documentMeta(uri: Uri): DocMeta? {
+        val cols = arrayOf(
+            OpenableColumns.DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+            OpenableColumns.SIZE,
+        )
+        return try {
+            contentResolver.query(uri, cols, null, null, null)?.use { c ->
+                if (!c.moveToFirst()) return null
+                fun str(name: String): String? {
+                    val i = c.getColumnIndex(name)
+                    return if (i >= 0 && !c.isNull(i)) c.getString(i) else null
                 }
+                fun num(name: String): Long {
+                    val i = c.getColumnIndex(name)
+                    return if (i >= 0 && !c.isNull(i)) c.getLong(i) else 0L
+                }
+                DocMeta(
+                    str(OpenableColumns.DISPLAY_NAME)?.takeIf { it.isNotBlank() } ?: "Document",
+                    num(DocumentsContract.Document.COLUMN_LAST_MODIFIED),
+                    num(OpenableColumns.SIZE),
+                )
             }
         } catch (_: Exception) {
-            // 이름을 못 읽어도 본문은 계속 시도한다
+            null
         }
-        return name?.takeIf { it.isNotBlank() }
     }
 
     /** PDF 에서 글을 뽑는다. 구글 문서를 가져오는 길의 마지막 한 칸이기도 하다. */

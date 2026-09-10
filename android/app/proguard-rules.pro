@@ -11,3 +11,8 @@
 -keepclasseswithmembernames class * {
     native <methods>;
 }
+
+# PdfBox-Android 는 JPEG2000 그림을 풀 때 별도 라이브러리(jp2-android)를 부른다.
+# 우리는 글만 뽑으므로 그 라이브러리를 넣지 않았고, 그러면 R8 이 "없는 클래스"라며
+# 빌드를 멈춘다. 그림을 안 볼 것이니 없어도 된다고 알려 준다.
+-dontwarn com.gemalto.jp2.**

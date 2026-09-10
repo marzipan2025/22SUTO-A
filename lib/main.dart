@@ -75,6 +75,10 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
   final _engine = NarrationEngine();
   final _listController = ScrollController();
 
+  /// 입력 화면 목록. 새 글은 맨 뒤에 붙으므로, 붙을 때마다 그리로 데려간다 —
+  /// 화면 밖에서 생기면 생긴 줄을 모른다.
+  final _sourceController = ScrollController();
+
   /// 입력 화면에 쌓이는 소스 목록. 항상 하나가 선택된 상태를 유지한다.
   List<SourceItem> _sources = [];
   String? _selectedId;
@@ -213,6 +217,9 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
   String? _version;
   bool _showList = false; // 입력 화면 ↔ 진행 화면
   bool _pickingFile = false;
+
+  /// 이름만 세워 두고 글을 기다리는 칸
+  String? _pendingDocId;
   Timer? _pickWatchdog;
 
   // ---- 음성 모델 (Supertonic 3) ----
@@ -419,6 +426,8 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
     unawaited(_measureFaces());
     _engine.onSentenceChanged = _onSentenceChanged;
     _playback.setMethodCallHandler(_onPlaybackCall);
+    // 문서를 고른 순간 알려 온다 — 글이 오기 전에 칸부터 세우려고
+    _fileMethod.setMethodCallHandler(_onFileCall);
     WidgetsBinding.instance.addObserver(this);
     _boot();
     _initShareIntent();
@@ -465,6 +474,7 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
     _shortFocus.removeListener(_onShortFocusChanged);
     _shortFocus.dispose();
     _listController.dispose();
+    _sourceController.dispose();
     super.dispose();
   }
 
@@ -1232,6 +1242,15 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
         Timer(const Duration(seconds: 2), () => _persistProgress());
   }
 
+  /// 문서를 고른 그 순간. 글은 아직 오는 중이다.
+  Future<dynamic> _onFileCall(MethodCall call) async {
+    if (call.method != 'documentPicked') return null;
+    final args = call.arguments;
+    final name = args is Map ? args['name']?.toString() : null;
+    _beginDocument(name ?? 'Document');
+    return null;
+  }
+
   Future<dynamic> _onPlaybackCall(MethodCall call) async {
     if (call.method == 'stopFromNotification') await _stop();
     return null;
@@ -1449,8 +1468,84 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
       _sources.add(item);
       _selectedId = item.id;
     });
+    _scrollSourcesToEnd();
     saveSources(_sources);
     unawaited(_refreshMade());
+  }
+
+  /// 고른 문서의 이름만 단 칸을 목록 맨 뒤에 세운다.
+  ///
+  /// 구글 문서는 드라이브에서 받아 글을 뽑는 데 몇 초가 걸린다. 그동안 화면에
+  /// 아무 일도 일어나지 않으면 눌린 것인지 알 수 없다. 이름이 먼저 서 있으면
+  /// 무엇을 가져오는 중인지 보이고, 글이 오면 그 자리가 채워진다.
+  void _beginDocument(String name) {
+    final item = SourceItem(
+      id: SourceItem.newId(),
+      kind: SourceKind.file,
+      text: '',
+      fileName: composeHangul(name),
+      addedAt: DateTime.now(),
+      loading: true,
+    );
+    setState(() {
+      _sources.add(item);
+      _selectedId = item.id;
+      _pendingDocId = item.id;
+    });
+    _scrollSourcesToEnd();
+    // 저장은 글이 온 뒤에 한다 — 받다 만 칸을 남기지 않는다
+  }
+
+  /// 대기 칸을 진짜 글로 갈아 끼운다
+  void _fillDocument(String text, String name, {String? note, int? chars}) {
+    final id = _pendingDocId;
+    _pendingDocId = null;
+    final filled = SourceItem(
+      id: id ?? SourceItem.newId(),
+      kind: SourceKind.file,
+      text: composeHangul(text),
+      fileName: composeHangul(name),
+      addedAt: DateTime.now(),
+    );
+    setState(() {
+      final at = id == null ? -1 : _sources.indexWhere((s) => s.id == id);
+      if (at >= 0) {
+        _sources[at] = filled;
+      } else {
+        _sources.add(filled);
+      }
+      _selectedId = filled.id;
+    });
+    saveSources(_sources);
+    unawaited(_refreshMade());
+    _showToast(note != null && note.isNotEmpty
+        ? note
+        : '${chars ?? filled.text.length} characters added');
+  }
+
+  /// 글이 오지 못했다 — 세워 둔 칸을 걷는다
+  void _dropPendingDocument() {
+    final id = _pendingDocId;
+    _pendingDocId = null;
+    if (id == null) return;
+    setState(() {
+      _sources.removeWhere((s) => s.id == id);
+      if (_selectedId == id) {
+        _selectedId = _sources.isNotEmpty ? _sources.last.id : null;
+      }
+    });
+  }
+
+  /// 목록의 맨 끝(방금 붙은 칸)으로 데려간다
+  void _scrollSourcesToEnd() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_sourceController.hasClients) return;
+      _sourceController.animateTo(
+        _sourceController.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOut,
+      );
+    });
   }
 
   Future<void> _pasteFromClipboard() async {
@@ -1554,26 +1649,31 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
       final raw = await _fileMethod.invokeMethod<Map<Object?, Object?>>('pickDocument');
       final map = (raw ?? const <Object?, Object?>{})
           .map((k, v) => MapEntry(k.toString(), v));
-      if (map['cancelled'] == true) return;
+      if (map['cancelled'] == true) {
+        _dropPendingDocument();
+        return;
+      }
       if (map['ok'] != true) {
+        _dropPendingDocument();
         _showToast(map['error']?.toString() ?? 'Cannot open this file');
         return;
       }
       final text = map['text']?.toString() ?? '';
       if (text.trim().isEmpty) {
+        _dropPendingDocument();
         _showToast('Nothing to read');
         return;
       }
       final name = map['name']?.toString() ?? 'Document';
-      final chars = map['chars'] ?? text.length;
+      final chars = map['chars'] is int ? map['chars'] as int : text.length;
       final note = map['note']?.toString() ?? '';
-      // 경로가 아니라 뽑아낸 글을 그대로 저장한다 (원본이 사라져도 남도록)
-      _addSource(kind: SourceKind.file, text: text, fileName: name);
-      // 파일 이름은 바로 아래 목록에 뜨므로 토스트에서는 뺀다
-      _showToast(note.isNotEmpty ? note : '$chars characters added');
+      // 경로가 아니라 뽑아낸 글을 그대로 저장한다 (원본이 사라져도 남도록).
+      // 세워 둔 칸이 있으면 그 자리를 채운다.
+      _fillDocument(text, name, note: note, chars: chars);
     } catch (e) {
       // 예외 원문은 로그로만 남긴다 — 토스트에 띄우면 화면을 뒤덮는다
       logger.e('file pick error', error: e);
+      _dropPendingDocument();
       _showToast('Cannot open this file');
     } finally {
       _pickWatchdog?.cancel();
@@ -2440,6 +2540,7 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
   Widget _sourceList() {
     return PixelScrollMask(
       child: ListView.separated(
+      controller: _sourceController,
       padding: EdgeInsets.zero,
       itemCount: _sources.length,
       separatorBuilder: (_, __) => const SizedBox(height: 8),
@@ -2467,13 +2568,15 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
           padding: const EdgeInsets.fromLTRB(12, 16, 12, 16),
           // 아직 고르지 않은 글은 한 번 눌러 고르고, 이미 고른 글(노란 카드)을
           // 다시 누르면 바로 그 글로 들어간다 — 아래 버튼까지 갈 필요가 없다.
-          onTap: () {
-            if (s.id == _selectedId) {
-              _start(ignoreShort: true);
-            } else {
-              setState(() => _selectedId = s.id);
-            }
-          },
+          onTap: s.loading
+              ? null
+              : () {
+                  if (s.id == _selectedId) {
+                    _start(ignoreShort: true);
+                  } else {
+                    setState(() => _selectedId = s.id);
+                  }
+                },
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -2504,6 +2607,14 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
                         color: skin.ink,
                       ),
                     ),
+                    if (s.loading) ...[
+                      const SizedBox(height: 8),
+                      Text('GETTING TEXT…',
+                          style: displayStyle(
+                              size: 11,
+                              color: skin.ink,
+                              letterSpacing: 1.4)),
+                    ],
                     if (_made[s.id]?.isNotEmpty ?? false) ...[
                       const SizedBox(height: 8),
                       MadeStrip(

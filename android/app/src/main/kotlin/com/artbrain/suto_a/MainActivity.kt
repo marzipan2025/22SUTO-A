@@ -7,6 +7,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import androidx.core.content.FileProvider
 import java.io.File
 import io.flutter.embedding.android.FlutterActivity
@@ -14,6 +17,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -42,9 +46,13 @@ class MainActivity : FlutterActivity() {
     private var eventSink: EventChannel.EventSink? = null
     private var playbackChannel: MethodChannel? = null
     private var pendingFileResult: MethodChannel.Result? = null
+    private var fileChannel: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        // PDF 를 읽을 때 쓰는 글꼴·CMap 을 앱 안에서 찾게 한다. 한 번만 하면 된다.
+        PDFBoxResourceLoader.init(applicationContext)
 
         initialText = extractText(intent)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
@@ -178,11 +186,12 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        MethodChannel(messenger, fileChannelName).setMethodCallHandler { call, result ->
+        fileChannel = MethodChannel(messenger, fileChannelName)
+        fileChannel?.setMethodCallHandler { call, result ->
             when (call.method) {
                 "pickDocument" -> {
                     if (pendingFileResult != null) {
-                        result.success(mapOf("ok" to false, "error" to "파일 선택창이 이미 열려 있어요"))
+                        result.success(mapOf("ok" to false, "error" to "The file picker is already open"))
                     } else {
                         pendingFileResult = result
                         openDocumentPicker()
@@ -249,14 +258,19 @@ class MainActivity : FlutterActivity() {
 
     // ------------------------------------------------------------ 문서 불러오기
     private fun openDocumentPicker() {
+        // CATEGORY_OPENABLE 을 붙이지 않는다.
+        //
+        // 그 갈래는 "바이트를 그대로 열 수 있는 것만" 이라는 뜻이라, 구글 문서처럼
+        // 내보내야 글이 되는 문서를 선택창이 **꺼진 채로** 그린다(enabled=false).
+        // 눌러도 아무 일이 없어, 드라이브까지 들어가 놓고 문서를 고르지 못했다.
+        // 떼어 내면 고를 수 있고, 뽑아내는 일은 [readGoogleDoc] 이 맡는다.
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
         }
         try {
             startActivityForResult(intent, pickDocumentRequestCode)
         } catch (e: Exception) {
-            pendingFileResult?.success(mapOf("ok" to false, "error" to "파일 선택창을 열 수 없어요"))
+            pendingFileResult?.success(mapOf("ok" to false, "error" to "Cannot open the file picker"))
             pendingFileResult = null
         }
     }
@@ -273,14 +287,20 @@ class MainActivity : FlutterActivity() {
             return
         }
 
-        // 압축 풀기·XML 파싱은 짧아도 메인 스레드를 막지 않도록 별도 스레드에서 처리
+        // 압축 풀기·XML 파싱은 짧아도 메인 스레드를 막지 않도록 별도 스레드에서 처리.
+        // 구글 문서는 드라이브에서 받아 오느라 몇 초가 걸리므로, 이름을 먼저
+        // 알려 화면에 칸이 서게 한다.
         Thread {
+            val name = queryDisplayName(uri) ?: "Document"
+            runOnUiThread {
+                fileChannel?.invokeMethod("documentPicked", mapOf("name" to name))
+            }
             val response = try {
-                extractDocument(uri)
+                extractDocument(uri, name)
             } catch (e: DocError) {
-                mapOf("ok" to false, "error" to (e.message ?: "읽을 수 없는 파일"))
+                mapOf("ok" to false, "error" to (e.message ?: "Cannot read this file"))
             } catch (e: Exception) {
-                mapOf("ok" to false, "error" to "읽을 수 없는 파일")
+                mapOf("ok" to false, "error" to "Cannot read this file")
             }
             runOnUiThread { result?.success(response) }
         }.start()
@@ -288,27 +308,37 @@ class MainActivity : FlutterActivity() {
 
     private class DocError(message: String) : Exception(message)
 
-    private fun extractDocument(uri: Uri): Map<String, Any?> {
-        val name = queryDisplayName(uri) ?: "문서"
+    private fun extractDocument(uri: Uri, name: String): Map<String, Any?> {
+        val type = contentResolver.getType(uri).orEmpty()
         val ext = name.substringAfterLast('.', "").lowercase()
+
+        // 구글 문서는 확장자가 없다. 이름이 아니라 종류를 보고 먼저 가른다.
+        if (type.startsWith(GOOGLE_DOC_PREFIX)) {
+            return finishDocument(readGoogleDoc(uri, type), name)
+        }
 
         val raw = when (ext) {
             "docx" -> readDocx(uri)
-            "doc" -> throw DocError("예전 .doc 형식은 읽을 수 없어요. Word에서 .docx로 저장한 뒤 다시 시도해주세요.")
-            "pdf" -> throw DocError("PDF는 아직 지원하지 않아요. 텍스트로 옮겨서 넣어주세요.")
+            "doc" -> throw DocError("Old .doc files cannot be read. Save it as .docx and try again.")
+            "pdf" -> readPdf(readBytes(uri))
             "html", "htm", "xhtml" -> stripHtml(readPlain(uri))
             "rtf" -> stripRtf(readPlain(uri))
             else -> readPlain(uri) // txt·md·csv·log·확장자 없음 등은 그대로 텍스트로 읽는다
         }
 
+        return finishDocument(raw, name)
+    }
+
+    /** 뽑아낸 글을 다듬어 Flutter 로 넘길 꼴로 만든다 */
+    private fun finishDocument(raw: String, name: String): Map<String, Any?> {
         val text = tidyText(raw)
-        if (text.isEmpty()) throw DocError("읽을 글이 없어요")
+        if (text.isEmpty()) throw DocError("Nothing to read in this file")
 
         var finalText = text
         var note = ""
         if (finalText.length > MAX_CHARS) {
             finalText = finalText.substring(0, MAX_CHARS)
-            note = "너무 길어 앞 ${"%,d".format(MAX_CHARS)}자만 가져왔어요"
+            note = "Too long — kept the first ${"%,d".format(MAX_CHARS)} characters"
         }
 
         return mapOf(
@@ -318,6 +348,58 @@ class MainActivity : FlutterActivity() {
             "chars" to finalText.length,
             "note" to note
         )
+    }
+
+    /**
+     * 구글 문서·스프레드시트를 글로 받아온다.
+     *
+     * 이 문서들은 폰에 바이트로 있는 파일이 아니다. 드라이브에 "이런 꼴로
+     * 내보내 달라"고 청해서 받아야 하고([openTypedAssetFileDescriptor]),
+     * 그래서 여느 파일처럼 [readPlain] 으로 열면 실패한다.
+     *
+     * 어떤 꼴로 줄 수 있는지는 드라이브가 알려 준다([getStreamTypes]). 그중
+     * **손이 가장 덜 가는 것**을 고른다 — 본문 그대로(text/plain)가 첫째고,
+     * 없으면 태그만 걷어내면 되는 html, 그다음이 압축을 풀어야 하는 docx 다.
+     * 어느 꼴로 받든 이미 있는 파서를 그대로 쓴다.
+     *
+     * 내보내기는 드라이브가 구글과 하는 일이라 인터넷이 필요하다. 읽어주는
+     * 일은 그 뒤로도 폰 안에서만 일어나고, 가져온 글은 목록에 남는다.
+     */
+    private fun readGoogleDoc(uri: Uri, type: String): String {
+        val offered = try {
+            contentResolver.getStreamTypes(uri, "*/*")?.toList().orEmpty()
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        // 표는 칸이 살아 있는 csv 가 낫고, 글은 본문 그대로가 낫다
+        // 손이 덜 가는 것부터 고른다. 드라이브가 구글 문서에 내주는 것은
+        // 지금 PDF 하나뿐이라 대개 마지막 것이 걸린다.
+        val wanted = if (type.endsWith(".spreadsheet")) {
+            listOf(MIME_CSV, MIME_TEXT, MIME_HTML, MIME_PDF)
+        } else {
+            listOf(MIME_TEXT, MIME_HTML, MIME_DOCX, MIME_RTF, MIME_CSV, MIME_PDF)
+        }
+        val chosen = wanted.firstOrNull { offered.contains(it) }
+            ?: offered.firstOrNull { it.startsWith("text/") }
+            // 그림·설문처럼 글로 옮길 수 없는 것들
+            ?: throw DocError("This Google file has no text to bring in")
+
+        val bytes = try {
+            contentResolver.openTypedAssetFileDescriptor(uri, chosen, null)?.use { fd ->
+                fd.createInputStream().use { it.readBytes() }
+            }
+        } catch (_: Exception) {
+            null
+        } ?: throw DocError("Could not fetch the Google file — check your connection")
+
+        return when {
+            chosen == MIME_PDF -> readPdf(bytes)
+            chosen == MIME_DOCX -> readDocxStream(ByteArrayInputStream(bytes))
+            chosen.startsWith(MIME_HTML) -> stripHtml(decodeBestEffort(bytes))
+            chosen == MIME_RTF -> stripRtf(decodeBestEffort(bytes))
+            else -> decodeBestEffort(bytes)
+        }
     }
 
     private fun queryDisplayName(uri: Uri): String? {
@@ -335,9 +417,39 @@ class MainActivity : FlutterActivity() {
         return name?.takeIf { it.isNotBlank() }
     }
 
+    /** PDF 에서 글을 뽑는다. 구글 문서를 가져오는 길의 마지막 한 칸이기도 하다. */
+    private fun readPdf(bytes: ByteArray): String {
+        val raw = try {
+            PDDocument.load(bytes).use { doc ->
+                val stripper = PDFTextStripper()
+                stripper.sortByPosition = true
+                // 문단이 바뀌는 자리에 표를 남긴다. 아래에서 줄바꿈을 모두 지울 때
+                // 이 표만 살려 문단을 되살린다.
+                stripper.setAddMoreFormatting(true)
+                stripper.paragraphStart = PARA_MARK
+                stripper.getText(doc)
+            }
+        } catch (e: Exception) {
+            throw DocError("Could not read text from this PDF")
+        }
+
+        // PDF 의 줄바꿈은 **종이 폭에서 끊긴 자리**일 뿐 글의 뜻과 상관이 없다.
+        // 그런데 문장 나누기는 줄바꿈마다 끊으므로(sentence_splitter.dart), 그대로
+        // 두면 "…네가 카운터" / "좀 봐줘라" 처럼 문장이 토막 나 읽힌다.
+        //
+        // 이을 때 사이에 아무것도 끼우지 않는다. 낱말 사이에서 끊긴 줄은 끝에
+        // 띄어쓰기를 달고 있고, 낱말 안에서 끊긴 줄은 붙어야 하기 때문이다.
+        val joined = raw.replace("\r", "").replace("\n", "").replace(PARA_MARK, "\n")
+        return joined
+    }
+
+    private fun readBytes(uri: Uri): ByteArray =
+        contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw DocError("Cannot open this file.")
+
     private fun readPlain(uri: Uri): String {
         val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: throw DocError("파일을 열 수 없어요.")
+            ?: throw DocError("Cannot open this file.")
         return decodeBestEffort(bytes)
     }
 
@@ -362,7 +474,11 @@ class MainActivity : FlutterActivity() {
 
     private fun readDocx(uri: Uri): String {
         val input = contentResolver.openInputStream(uri)
-            ?: throw DocError("Word 파일을 열 수 없어요.")
+            ?: throw DocError("Cannot open this Word file.")
+        return readDocxStream(input)
+    }
+
+    private fun readDocxStream(input: InputStream): String {
         try {
             ZipInputStream(input).use { zip ->
                 var entry = zip.nextEntry
@@ -376,9 +492,9 @@ class MainActivity : FlutterActivity() {
         } catch (e: DocError) {
             throw e
         } catch (e: Exception) {
-            throw DocError("Word 파일을 열 수 없어요. 파일이 손상되었을 수 있어요.")
+            throw DocError("Cannot open this Word file — it may be damaged.")
         }
-        throw DocError("Word 파일을 열 수 없어요. 파일이 손상되었을 수 있어요.")
+        throw DocError("Cannot open this Word file — it may be damaged.")
     }
 
     /** docx는 zip 안의 word/document.xml에 본문이 들어 있다 (문단 <w:p> 안에 <w:t> 텍스트 조각들) */
@@ -463,6 +579,17 @@ class MainActivity : FlutterActivity() {
     }
 
     companion object {
+        /** 구글 문서·스프레드시트·슬라이드가 쓰는 종류 이름의 머리 */
+        private const val GOOGLE_DOC_PREFIX = "application/vnd.google-apps"
+        private const val MIME_TEXT = "text/plain"
+        private const val MIME_HTML = "text/html"
+        private const val MIME_CSV = "text/csv"
+        private const val MIME_RTF = "application/rtf"
+        private const val MIME_PDF = "application/pdf"
+        /** PDF 에서 문단이 바뀌는 자리에 잠깐 세워 두는 표. 글에 나올 리 없는 글자다. */
+        private const val PARA_MARK = "\u0001"
+        private const val MIME_DOCX =
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         private const val WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
         private val ENCODINGS = listOf("UTF-8", "MS949", "EUC-KR", "UTF-16")
         private const val MAX_CHARS = 300_000 // 너무 큰 파일은 잘라서 앱이 멈추지 않게 한다

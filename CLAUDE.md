@@ -52,6 +52,9 @@ APK 이름은 `22SUTO-A-vX.Y.Z.apk` 여야 한다 — 앱 안의 UPDATE 가 릴�
 `android/app/build.gradle.kts` 의 `packaging.jniLibs.excludes` 가 한다.
 104MB → 36.5MB.
 
+PDF 에서 글을 뽑는 PdfBox-Android 를 들이면서 36.4 → 42.2MB 가 됐다. 구글
+드라이브가 구글 문서를 PDF 로만 내주기 때문에 치른 값이다 (README 참고).
+
 - `defaultConfig` 의 `ndk.abiFilters` 로는 **안 된다.** 우리가 빌드한 것만
   걸러지고 ONNX Runtime 처럼 AAR 로 딸려 오는 `.so` 는 세 벌이 그대로 남는다.
 - `flutter build --target-platform android-arm64` 는 **절반만** 듣는다.

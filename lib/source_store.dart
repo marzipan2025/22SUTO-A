@@ -24,6 +24,7 @@ class SourceItem {
     required this.addedAt,
     this.lastIndex = 0,
     this.lastFilePath,
+    this.loading = false,
   });
 
   final String id;
@@ -38,6 +39,14 @@ class SourceItem {
   /// 그 문장의 음성 파일 경로.
   /// 앱을 다시 켰을 때 이 한 개만 남기고 나머지 대기열은 지운다.
   String? lastFilePath;
+
+  /// 글은 아직 오는 중이고 이름만 아는 상태.
+  ///
+  /// 구글 문서는 드라이브에서 받아 뽑아내는 데 몇 초가 걸린다. 그동안 화면이
+  /// 아무 일도 없는 것처럼 보이지 않도록, 고른 즉시 이름만 단 칸을 세워 두고
+  /// 글이 오면 채운다. **저장하지 않는다** — 받다 만 칸이 다음에 켰을 때
+  /// 남아 있으면 안 된다.
+  final bool loading;
 
   /// 셀에 보여줄 문구 — 파일은 파일명, 붙여넣기는 본문 앞부분
   String get label {

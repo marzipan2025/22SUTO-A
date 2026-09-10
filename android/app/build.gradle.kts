@@ -64,6 +64,15 @@ android {
     }
 }
 
+dependencies {
+    // PDF 에서 글을 뽑는다.
+    //
+    // 드라이브는 구글 문서를 **PDF 로만** 내준다(2026-09 확인: getStreamTypes 가
+    // application/pdf 하나만 돌려준다). 그래서 문서를 가져오는 길의 마지막 한 칸이
+    // 이것이다. 덤으로 여느 PDF 도 읽을 수 있게 된다.
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+}
+
 kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17

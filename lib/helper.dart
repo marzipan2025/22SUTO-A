@@ -3,12 +3,8 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show kDebugMode;
-import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:logger/logger.dart';
-import 'package:path_provider/path_provider.dart';
-
-import 'update_check.dart' show buildStamp;
 
 /// 릴리스에서도 경고와 오류만은 남긴다.
 ///
@@ -235,11 +231,7 @@ class UnicodeProcessor {
   UnicodeProcessor._(this.indexer);
 
   static Future<UnicodeProcessor> load(String path) async {
-    final json = jsonDecode(
-      path.startsWith('assets/')
-          ? await rootBundle.loadString(path)
-          : File(path).readAsStringSync(),
-    );
+    final json = jsonDecode(await File(path).readAsString());
 
     final indexer = json is List
         ? {
@@ -301,43 +293,74 @@ class TextToSpeech {
         chunkCompressFactor = cfgs['ttl']['chunk_compress_factor'],
         ldim = cfgs['ttl']['latent_dim'];
 
-  Future<Map<String, dynamic>> call(
+  Future<({Float32List wav, double duration})> call(
       String text, String lang, Style style, int totalStep,
       {double speed = 1.05, double silenceDuration = 0.3}) async {
     final maxLen = (lang == 'ko' || lang == 'ja') ? 120 : 300;
     final chunks = _chunkText(text, maxLen: maxLen);
-    final langList = List.filled(chunks.length, lang);
-    List<double>? wavCat;
+
+    // 조각마다 만든 소리를 모았다가 마지막에 한 번만 잇는다.
+    // 조각이 늘 때마다 앞의 것을 통째로 새로 베끼면, 긴 문장에서
+    // 수십만 개짜리 배열을 몇 번이고 다시 만들게 된다.
+    final parts = <Float32List>[];
     double durCat = 0;
-
     for (var i = 0; i < chunks.length; i++) {
-      final result = await _infer([chunks[i]], [langList[i]], style, totalStep,
+      final result = await _infer([chunks[i]], [lang], style, totalStep,
           speed: speed);
-      final wav = _safeCast<double>(result['wav']);
-      final duration = _safeCast<double>(result['duration']);
-
-      if (wavCat == null) {
-        wavCat = wav;
-        durCat = duration[0];
-      } else {
-        wavCat = [
-          ...wavCat,
-          ...List<double>.filled((silenceDuration * sampleRate).floor(), 0.0),
-          ...wav
-        ];
-        durCat += duration[0] + silenceDuration;
-      }
+      parts.add(result.wav);
+      durCat += result.duration + (i > 0 ? silenceDuration : 0);
     }
 
-    return {
-      'wav': wavCat,
-      'duration': [durCat]
-    };
+    final gap = (silenceDuration * sampleRate).floor();
+    final total = parts.fold<int>(0, (n, p) => n + p.length) +
+        gap * (parts.length - 1);
+    final wav = Float32List(total); // 사이의 쉼은 처음부터 0 이다
+    var at = 0;
+    for (var i = 0; i < parts.length; i++) {
+      if (i > 0) at += gap;
+      wav.setAll(at, parts[i]);
+      at += parts[i].length;
+    }
+
+    return (wav: wav, duration: durCat);
   }
 
-  Future<Map<String, dynamic>> _infer(
+  /// 한 조각을 만든다.
+  ///
+  /// **여기서 만든 텐서는 모두 여기서 돌려준다.** 플러그인은 텐서를 네이티브
+  /// 쪽 표에 넣어 두고 dispose 를 불러야만 꺼낸다. 전에는 확산 단계의 것만
+  /// 돌려주고 나머지 일곱(text_ids 둘, 마스크 둘, 단계 수, 길이 예측과
+  /// 텍스트 인코딩의 출력)은 버려 두어, 문장마다 네이티브 메모리가 쌓였다.
+  /// 목소리 텐서([Style])는 두고두고 쓰므로 건드리지 않는다.
+  Future<({Float32List wav, double duration})> _infer(
       List<String> textList, List<String> langList, Style style, int totalStep,
       {double speed = 1.05}) async {
+    final owned = <OrtValue>[];
+    try {
+      return await _inferOwned(
+          textList, langList, style, totalStep, speed, owned);
+    } finally {
+      for (final v in owned) {
+        try {
+          await v.dispose();
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<({Float32List wav, double duration})> _inferOwned(
+      List<String> textList,
+      List<String> langList,
+      Style style,
+      int totalStep,
+      double speed,
+      List<OrtValue> owned) async {
+    Future<OrtValue> keep(Future<OrtValue> v) async {
+      final t = await v;
+      owned.add(t);
+      return t;
+    }
+
     final bsz = textList.length;
     final result = textProcessor.call(textList, langList);
 
@@ -357,24 +380,27 @@ class TextToSpeech {
 
     final textIdsShape = [bsz, textIds[0].length];
     final textMaskShape = [bsz, 1, textMask[0][0].length];
-    final textMaskTensor = await _toTensor(textMask, textMaskShape);
+    final textMaskTensor = await keep(_toTensor(textMask, textMaskShape));
 
     // 확산 루프 앞의 준비 단계(길이 예측 + 텍스트 인코딩)가 전체 시간에서
     // 차지하는 비중을 직접 재본다 — 유닛을 합쳐서 얻을 수 있는 이득의 상한이다.
     final prepStart = DateTime.now();
+    final textIdsTensor = await keep(_intToTensor(textIds, textIdsShape));
     final dpResult = await dpOrt.run({
-      'text_ids': await _intToTensor(textIds, textIdsShape),
+      'text_ids': textIdsTensor,
       'style_dp': style.dp,
       'text_mask': textMaskTensor,
     });
+    owned.addAll(dpResult.values);
     final durOnnx = _safeCast<double>(await dpResult.values.first.asList());
     final scaledDur = durOnnx.map((d) => d / speed).toList();
 
     final textEncResult = await textEncOrt.run({
-      'text_ids': await _intToTensor(textIds, textIdsShape),
+      'text_ids': textIdsTensor,
       'style_ttl': style.ttl,
       'text_mask': textMaskTensor,
     });
+    owned.addAll(textEncResult.values);
     final prepMs = DateTime.now().difference(prepStart).inMilliseconds;
 
     final latentData = _sampleNoisyLatent(scaledDur);
@@ -398,10 +424,10 @@ class TextToSpeech {
 
     final latentShape = [bsz, noisyLatent[0].length, noisyLatent[0][0].length];
     final latentMaskTensor =
-        await _toTensor(latentMask, [bsz, 1, latentMask[0][0].length]);
+        await keep(_toTensor(latentMask, [bsz, 1, latentMask[0][0].length]));
 
-    final totalStepTensor =
-        await _scalarToTensor(List.filled(bsz, totalStep.toDouble()), [bsz]);
+    final totalStepTensor = await keep(
+        _scalarToTensor(List.filled(bsz, totalStep.toDouble()), [bsz]));
 
     // 잠재값을 평탄한 Float32List로 한 번만 만들어 두고 반복 사용한다.
     //
@@ -442,21 +468,21 @@ class TextToSpeech {
     final loopMs = DateTime.now().difference(loopStart).inMilliseconds;
 
     final vocStart = DateTime.now();
-    final finalLatent = await OrtValue.fromList(latentFlat, latentShape);
+    final finalLatent = await keep(OrtValue.fromList(latentFlat, latentShape));
     final vocoderResult = await vocoderOrt.run({'latent': finalLatent});
+    owned.addAll(vocoderResult.values);
     final wavRaw = await vocoderResult.values.first.asFlattenedList();
-    final wav = List<double>.from(wavRaw.cast<double>());
+    // 숫자 하나하나가 따로 담기는 List<double> 대신 평탄한 배열로 받는다
+    final wav = Float32List(wavRaw.length);
+    for (var i = 0; i < wavRaw.length; i++) {
+      wav[i] = (wavRaw[i] as num).toDouble();
+    }
     final vocMs = DateTime.now().difference(vocStart).inMilliseconds;
 
     logger.i('  · 잠재값 ${latentFlat.length}개 · 준비 ${prepMs}ms · 확산 $totalStep단계 ${loopMs}ms '
         '(단계당 ${loopMs ~/ totalStep}ms) · 보코더 ${vocMs}ms');
 
-    await finalLatent.dispose();
-    for (final v in vocoderResult.values) {
-      await v.dispose();
-    }
-
-    return {'wav': wav, 'duration': scaledDur};
+    return (wav: wav, duration: scaledDur[0]);
   }
 
   Map<String, dynamic> _sampleNoisyLatent(List<double> duration) {
@@ -574,14 +600,11 @@ class TextToSpeech {
   }
 }
 
-Future<TextToSpeech> loadTextToSpeech(String onnxDir,
-    {bool useGpu = false}) async {
-  if (useGpu) throw Exception('GPU mode not supported yet');
-
+Future<TextToSpeech> loadTextToSpeech(String onnxDir) async {
   logger.i('Loading TTS models from $onnxDir');
 
   final cfgs = await _loadCfgs(onnxDir);
-  final sessions = await _loadOnnxAll(onnxDir, await buildStamp());
+  final sessions = await _loadOnnxAll(onnxDir);
   final textProcessor =
       await UnicodeProcessor.load('$onnxDir/unicode_indexer.json');
 
@@ -600,11 +623,7 @@ Future<TextToSpeech> loadTextToSpeech(String onnxDir,
 Future<Style> loadVoiceStyle(List<String> paths) async {
   final bsz = paths.length;
 
-  final firstJson = jsonDecode(
-    paths[0].startsWith('assets/')
-        ? await rootBundle.loadString(paths[0])
-        : File(paths[0]).readAsStringSync(),
-  );
+  final firstJson = jsonDecode(await File(paths[0]).readAsString());
 
   final ttlDims = List<int>.from(firstJson['style_ttl']['dims']);
   final dpDims = List<int>.from(firstJson['style_dp']['dims']);
@@ -613,11 +632,9 @@ Future<Style> loadVoiceStyle(List<String> paths) async {
   final dpFlat = Float32List(bsz * dpDims[1] * dpDims[2]);
 
   for (var i = 0; i < bsz; i++) {
-    final json = jsonDecode(
-      paths[i].startsWith('assets/')
-          ? await rootBundle.loadString(paths[i])
-          : File(paths[i]).readAsStringSync(),
-    );
+    final json = i == 0
+        ? firstJson
+        : jsonDecode(await File(paths[i]).readAsString());
 
     final ttlData = _flattenToDouble(json['style_ttl']['data']);
     final dpData = _flattenToDouble(json['style_dp']['data']);
@@ -641,41 +658,8 @@ Future<Style> loadVoiceStyle(List<String> paths) async {
 
 Future<Map<String, dynamic>> _loadCfgs(String onnxDir) async {
   final path = '$onnxDir/tts.json';
-  final json = jsonDecode(path.startsWith('assets/')
-      ? await rootBundle.loadString(path)
-      : File(path).readAsStringSync());
+  final json = jsonDecode(await File(path).readAsString());
   return json as Map<String, dynamic>;
-}
-
-/// 앱 속에 든 모델을 파일로 꺼낸다. ONNX 는 파일 경로만 받기 때문이다.
-///
-/// **이미 꺼내 둔 것이 지금 앱의 것이면 그대로 쓴다.** 네 모델을 합치면
-/// 400MB 가 넘어, 켤 때마다 다시 꺼내는 데만 5초 넘게 걸렸다. 그동안 첫
-/// 화면이 뜨지 못하고 아이콘만 보였다.
-/// [stamp] 는 설치본마다 달라지므로, 앱을 새로 깔면 저절로 다시 꺼낸다.
-Future<String> copyModelToFile(String path, String stamp) async {
-  // 앱 밖에 받아 둔 모델은 이미 파일이다 — 꺼낼 것이 없다.
-  if (!path.startsWith('assets/')) return path;
-
-  final tempDir = await getApplicationCacheDirectory();
-  final modelPath = '${tempDir.path}/${path.split("/").last}';
-  final file = File(modelPath);
-  final mark = File('$modelPath.stamp');
-
-  if (stamp.isNotEmpty && file.existsSync() && mark.existsSync()) {
-    try {
-      if (mark.readAsStringSync() == stamp) return modelPath;
-    } catch (_) {}
-  }
-
-  final byteData = await rootBundle.load(path);
-  await file.writeAsBytes(byteData.buffer.asUint8List());
-  if (stamp.isNotEmpty) {
-    try {
-      await mark.writeAsString(stamp);
-    } catch (_) {}
-  }
-  return modelPath;
 }
 
 /// 이 기기에서 쓸 수 있는 가장 빠른 실행 설정을 고른다.
@@ -706,7 +690,7 @@ Future<OrtSessionOptions> _bestSessionOptions(OnnxRuntime ort) async {
   );
 }
 
-Future<Map<String, OrtSession>> _loadOnnxAll(String dir, String stamp) async {
+Future<Map<String, OrtSession>> _loadOnnxAll(String dir) async {
   final ort = OnnxRuntime();
   final models = [
     'duration_predictor',
@@ -720,20 +704,11 @@ Future<Map<String, OrtSession>> _loadOnnxAll(String dir, String stamp) async {
   final options = await _bestSessionOptions(ort);
 
   final sessions = await Future.wait(models.map((name) async {
-    // [copyModelToFile] 은 어느 쪽이든 **파일 경로**를 돌려준다 — 앱 밖에
-    // 받아 둔 모델은 이미 파일이고, 앱에 든 것은 꺼내 놓은 자리다.
-    //
-    // 그러므로 여는 것도 파일을 여는 [OnnxRuntime.createSession] 이라야 한다.
+    // 파일을 여는 [OnnxRuntime.createSession] 이라야 한다.
     // createSessionFromAsset 은 이름 그대로 인자를 **애셋 이름**으로 알아듣고
     // rootBundle 에 물으러 간다. 모델을 APK 밖으로 뺀 v0.5.0 이후로는
     // 여기에 절대경로가 들어오므로 "Unable to load asset" 으로 넘어진다.
-    //
-    // 그런데도 한동안 굴러갔던 것은, 애셋으로 넣던 시절에 임시 폴더로 꺼내
-    // 둔 모델이 폰에 남아 있었기 때문이다. 그 패키지는 애셋을 꺼내기 전에
-    // '임시폴더/파일이름' 이 이미 있는지 보는데, 옛 파일이 거기 걸려서
-    // 넘긴 경로는 쓰이지도 않은 채 세션이 열렸다. 앱을 지우면 그 캐시가
-    // 사라지므로, 새로 까는 사람에게는 처음부터 서지 않는 앱이었다.
-    final path = await copyModelToFile('$dir/$name.onnx', stamp);
+    final path = '$dir/$name.onnx';
     logger.d('Loading $name.onnx');
     try {
       return await ort.createSession(path, options: options);
@@ -757,57 +732,39 @@ List<double> _flattenToDouble(dynamic list) {
   return [list is num ? list.toDouble() : double.parse(list.toString())];
 }
 
-void writeWavFile(String filename, List<double> audioData, int sampleRate) {
+/// 소리를 16bit 모노 WAV 로 쓴다.
+///
+/// 화면을 그리는 스레드에서 돈다. 파일 쓰기는 기다리지 않고 넘겨, 쓰는
+/// 동안 화면이 멎지 않게 한다.
+Future<void> writeWavFile(
+    String filename, Float32List audioData, int sampleRate) async {
   const numChannels = 1;
   const bitsPerSample = 16;
   final dataSize = audioData.length * 2;
 
-  final buffer = ByteData(44 + dataSize);
-  var offset = 0;
+  final bytes = Uint8List(44 + dataSize);
+  final header = ByteData.sublistView(bytes, 0, 44);
+  void tag(int at, String s) => bytes.setAll(at, ascii.encode(s));
 
-  // RIFF header
-  for (var byte in [0x52, 0x49, 0x46, 0x46]) {
-    buffer.setUint8(offset++, byte);
-  }
-  buffer.setUint32(offset, 36 + dataSize, Endian.little);
-  offset += 4;
+  tag(0, 'RIFF');
+  header.setUint32(4, 36 + dataSize, Endian.little);
+  tag(8, 'WAVE');
+  tag(12, 'fmt ');
+  header.setUint32(16, 16, Endian.little);
+  header.setUint16(20, 1, Endian.little); // PCM
+  header.setUint16(22, numChannels, Endian.little);
+  header.setUint32(24, sampleRate, Endian.little);
+  header.setUint32(28, sampleRate * numChannels * 2, Endian.little);
+  header.setUint16(32, numChannels * 2, Endian.little);
+  header.setUint16(34, bitsPerSample, Endian.little);
+  tag(36, 'data');
+  header.setUint32(40, dataSize, Endian.little);
 
-  // WAVE
-  for (var byte in [0x57, 0x41, 0x56, 0x45]) {
-    buffer.setUint8(offset++, byte);
-  }
-
-  // fmt chunk
-  for (var byte in [0x66, 0x6D, 0x74, 0x20]) {
-    buffer.setUint8(offset++, byte);
-  }
-  buffer.setUint32(offset, 16, Endian.little);
-  offset += 4;
-  buffer.setUint16(offset, 1, Endian.little);
-  offset += 2;
-  buffer.setUint16(offset, numChannels, Endian.little);
-  offset += 2;
-  buffer.setUint32(offset, sampleRate, Endian.little);
-  offset += 4;
-  buffer.setUint32(offset, sampleRate * numChannels * 2, Endian.little);
-  offset += 4;
-  buffer.setUint16(offset, numChannels * 2, Endian.little);
-  offset += 2;
-  buffer.setUint16(offset, bitsPerSample, Endian.little);
-  offset += 2;
-
-  // data chunk
-  for (var byte in [0x64, 0x61, 0x74, 0x61]) {
-    buffer.setUint8(offset++, byte);
-  }
-  buffer.setUint32(offset, dataSize, Endian.little);
-  offset += 4;
-
-  // Write audio samples
+  final samples = ByteData.sublistView(bytes, 44);
   for (var i = 0; i < audioData.length; i++) {
     final sample = (audioData[i].clamp(-1.0, 1.0) * 32767).round();
-    buffer.setInt16(offset + i * 2, sample, Endian.little);
+    samples.setInt16(i * 2, sample, Endian.little);
   }
 
-  File(filename).writeAsBytesSync(buffer.buffer.asUint8List());
+  await File(filename).writeAsBytes(bytes);
 }

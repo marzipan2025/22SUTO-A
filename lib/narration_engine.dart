@@ -71,19 +71,13 @@ class NarrationEngine extends ChangeNotifier {
   int _steps = 8;
   double _speed = 1.05;
 
-  /// 다른 글로 옮겨갈 때 남겨 둘 음성 파일 수 (현재 문장 + 뒤 9개).
-  ///
-  /// 44.1kHz 모노 16bit WAV라 한 개가 대략 1MB 안팎이므로,
-  /// 글 하나당 10MB 정도를 들고 있는 셈이다.
-  /// 만들어둔 음성을 모두 합쳐 이만큼까지만 들고 있는다.
-  /// 넘으면 오래전에 넣은 글부터 음성을 버린다 (글 자체는 남는다).
+  /// 만들어둔 음성의 상한. 넘어도 지우지 않는다 — [voiceFull] 로 알리기만
+  /// 하고, 지울지는 사람이 설정에서 정한다.
   static const voiceLimitBytes = 5 * 1024 * 1024 * 1024; // 5GB
 
   /// 지금 읽고 있는 글의 id
   String? _sourceId;
   String? get sourceId => _sourceId;
-
-  /// 글별로 보관해 둔 대기열 — sourceId → (문장 번호 → 음성 파일 경로).
 
   /// 이미 버려진 엔진인가.
   ///
@@ -209,9 +203,62 @@ class NarrationEngine extends ChangeNotifier {
   /// 현재 문장이 바뀔 때 호출 (알림 문구 갱신용)
   void Function(SentenceItem item)? onSentenceChanged;
 
+  /// 폰이 깨어 있어야 하는지가 바뀔 때 호출 — 화면이 절전 잠금을 쥐고 놓는다.
+  void Function(bool awake)? onAwakeChanged;
+  bool _awake = false;
+
+  /// 폰이 깨어 있어야 하는가.
+  ///
+  /// 읽고 있으면 당연히 그렇다. 세워 두었어도 **아직 만들 문장이 남았으면**
+  /// 깨어 있는다 — 멈춘 사이에 앞쪽을 채워 두라는 뜻이다. 세워 두었고 더
+  /// 만들 것도 없으면 잠들어도 된다. 끝까지 읽었으면 물론이다.
+  bool get needsAwake =>
+      _running &&
+      (!_userPaused || _synthesizingIndex >= 0 || _pickNext() != null);
+
+  void _updateAwake() {
+    final a = needsAwake;
+    if (a == _awake) return;
+    _awake = a;
+    onAwakeChanged?.call(a);
+  }
+
+  /// 일꾼이 할 일 없이 잠든 자리. 깨우면 곧바로 다음 문장을 고른다.
+  ///
+  /// 전에는 0.12초마다 스스로 깨어 할 일을 찾았다. 다 만든 뒤에도, 세워 둔
+  /// 채 몇 시간이 지나도 그랬다 — 절전 잠금을 쥔 채로 1초에 여덟 번씩.
+  /// 이제는 할 일이 생기는 쪽(자리 옮기기, 다시 만들기, 재개)이 깨운다.
+  Completer<void>? _wake;
+
+  Future<void> _nap([Duration? max]) {
+    final f = (_wake ??= Completer<void>()).future;
+    return max == null ? f : f.timeout(max, onTimeout: () {});
+  }
+
+  void _wakeWorker() {
+    final c = _wake;
+    _wake = null;
+    if (c != null && !c.isCompleted) c.complete();
+  }
+
+  /// 세워 둔 동안 문장 사이에 쉬는 틈.
+  ///
+  /// 멈춘 동안에는 서두를 까닭이 없다. 쉬지 않고 코어 여섯을 돌리면
+  /// 폰이 뜨거워지고 열 때문에 도리어 느려진다. 전력은 거의 같지만
+  /// (만드는 일의 양은 같다) 열이 빠질 틈이 생긴다. 다시 읽기 시작하면
+  /// 곧바로 깨어 쉬지 않고 만든다.
+  static const pausedBreather = Duration(seconds: 2);
+
   // ---------------------------------------------------------------- 초기화
-  /// 앞쪽이 비었는지 이따금 들여다보는 눈.
+  /// 앞쪽이 비었는지 이따금 들여다보는 눈. 글을 읽는 동안만 뜬다.
   Timer? _watchdog;
+
+  void _armWatchdog(bool on) {
+    _watchdog?.cancel();
+    _watchdog = on
+        ? Timer.periodic(const Duration(seconds: 2), (_) => _kickIfIdle())
+        : null;
+  }
 
   /// 재생 중인데 앞쪽 [minReadyAhead] 개가 채워져 있지 않고, 만드는 중도
   /// 아니라면 — 일꾼이 어디선가 멎은 것이다. 곧바로 다시 세운다.
@@ -239,13 +286,14 @@ class NarrationEngine extends ChangeNotifier {
       _running = true;
       unawaited(_worker(_generation));
     }
+    _wakeWorker(); // 잠들어 있었다면 깨운다
     unawaited(_pump(_generation));
   }
 
   Future<void> loadModels() async {
     _setStatus('Starting the voice engine…');
     try {
-      _tts = await loadTextToSpeech(await onnxDirPath(), useGpu: false);
+      _tts = await loadTextToSpeech(await onnxDirPath());
       await _style('M1');
     } catch (e, st) {
       // 여기서 넘어지면 화면은 '준비 중...' 에 선 채로 영영 멈춰 있었다.
@@ -257,9 +305,6 @@ class NarrationEngine extends ChangeNotifier {
       rethrow;
     }
     _setStatus('Ready');
-
-    _watchdog?.cancel();
-    _watchdog = Timer.periodic(const Duration(seconds: 2), (_) => _kickIfIdle());
 
     player.sequenceStateStream.listen(_onSequenceState);
     player.processingStateStream.listen((s) {
@@ -366,6 +411,8 @@ class NarrationEngine extends ChangeNotifier {
     _warmOk = false;
     _setStatus('Making the first sentence…');
 
+    _armWatchdog(true);
+    _updateAwake();
     unawaited(_worker(gen));
     unawaited(_pump(gen));
   }
@@ -405,6 +452,11 @@ class NarrationEngine extends ChangeNotifier {
     _running = false;
     _stalled = false;
     _synthesizingIndex = -1;
+    _armWatchdog(false);
+    _wakeWorker(); // 잠든 옛 일꾼이 깨어 스스로 물러나게
+    // 절전 잠금은 부른 쪽이 정리한다 — 멈추면 알림째 내리고, 다른 글로
+    // 옮기면 곧 다시 쥔다. 여기서 알리면 알림이 한 번 꺼졌다 켜진다.
+    _awake = false;
     await _withPlaylist(() async {
       _playlistGen++;
       _playlistEnd = 0;
@@ -469,12 +521,15 @@ class NarrationEngine extends ChangeNotifier {
   Future<void> pause() async {
     _userPaused = true;
     notifyListeners();
+    _updateAwake();
     await player.pause();
   }
 
   Future<void> resume() async {
     _userPaused = false;
     notifyListeners();
+    _updateAwake();
+    _wakeWorker(); // 쉬는 틈에 있었다면 곧바로 이어 만든다
     // 세워 둔 사이에 다음 문장이 다 만들어져 대기열에 들어와 있을 수 있다.
     // 그때는 재생기가 아직 그 자리에 서 있지 않으므로 밀어 준다.
     unawaited(_pump(_generation));
@@ -544,6 +599,8 @@ class NarrationEngine extends ChangeNotifier {
         logger.e('대기열 비우기 실패', error: e, stackTrace: st);
       }
     });
+    _updateAwake();
+    _wakeWorker();
     unawaited(_pump(_generation));
   }
 
@@ -605,8 +662,11 @@ class NarrationEngine extends ChangeNotifier {
         _sessionDir = await _sessionDirFor(id);
       }
       _setStatus('Resuming…');
+      _armWatchdog(true);
       unawaited(_worker(_generation));
     }
+    _updateAwake();
+    _wakeWorker();
 
     notifyListeners();
     await _pump(gen);
@@ -639,7 +699,9 @@ class NarrationEngine extends ChangeNotifier {
     while (gen == _generation && _running) {
       final i = _pickNext();
       if (i == null) {
-        await Future.delayed(const Duration(milliseconds: 120));
+        // 다 만들었다. 세워 둔 상태면 이제 잠들어도 된다.
+        _updateAwake();
+        await _nap();
         continue;
       }
 
@@ -672,10 +734,11 @@ class NarrationEngine extends ChangeNotifier {
         if (gen != _generation) return;
         final t1 = DateTime.now();
 
-        final wav = (result['wav'] as List).cast<double>();
+        final wav = result.wav;
         final path =
             '${dir.path}/${voiceFileName(i, item.text, voice, signature)}';
-        writeWavFile(path, wav, _tts!.sampleRate);
+        await writeWavFile(path, wav, _tts!.sampleRate);
+        if (gen != _generation) return;
         final t2 = DateTime.now();
 
         final audioMs = wav.length * 1000 ~/ _tts!.sampleRate;
@@ -711,6 +774,8 @@ class NarrationEngine extends ChangeNotifier {
       await _pump(gen);
       await _checkWarmup(gen);
       await _checkStorage(gen);
+
+      if (_userPaused && gen == _generation) await _nap(pausedBreather);
     }
   }
 
@@ -908,6 +973,9 @@ class NarrationEngine extends ChangeNotifier {
     if (!_running) return;
     _running = false;
     _stalled = false;
+    _armWatchdog(false);
+    _wakeWorker();
+    _updateAwake();
     for (final it in _items) {
       if (it.status != SentenceStatus.failed) it.status = SentenceStatus.done;
     }
@@ -1173,14 +1241,21 @@ class NarrationEngine extends ChangeNotifier {
     return sum;
   }
 
-  /// 예전에는 음성을 캐시에 뒀다. 옮긴 뒤 남은 것들을 한 번 걷어낸다.
+  /// 캐시에 남은 옛 것들을 걷어낸다.
+  ///
+  ///  · suto_* 폴더 — 예전에는 음성을 캐시에 뒀다.
+  ///  · *.onnx(.stamp) — v0.5.0 전에는 앱 속의 모델을 캐시로 꺼내 썼다.
+  ///    모델을 따로 받는 지금은 쓰이지 않는데, 네 개를 합쳐 400MB 가 넘는다.
   static Future<void> _sweepLegacyCache() async {
     try {
       final base = await getTemporaryDirectory();
       for (final entry in base.listSync()) {
-        if (entry is Directory &&
-            entry.path.split('/').last.startsWith('suto_')) {
+        final name = entry.path.split('/').last;
+        if (entry is Directory && name.startsWith('suto_')) {
           entry.deleteSync(recursive: true);
+        } else if (entry is File &&
+            (name.endsWith('.onnx') || name.endsWith('.onnx.stamp'))) {
+          entry.deleteSync();
         }
       }
     } catch (_) {}
@@ -1202,9 +1277,10 @@ class NarrationEngine extends ChangeNotifier {
     _disposed = true;
     _generation++;
     _watchdog?.cancel();
+    _wakeWorker();
     player.dispose();
-    // 음성 파일은 지우지 않는다. 앱을 다시 켤 때 cleanupTemp()가
-    // 각 글의 마지막 재생 위치 파일만 남기고 정리한다.
+    // 음성 파일은 지우지 않는다. 앱을 다시 켤 때 [pruneVoice] 가
+    // 목록에서 없어진 글의 것만 정리한다.
     super.dispose();
   }
 }

@@ -428,6 +428,7 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
     _shortFocus.addListener(_onShortFocusChanged);
     unawaited(_measureFaces());
     _engine.onSentenceChanged = _onSentenceChanged;
+    _engine.onAwakeChanged = _onAwakeChanged;
     _playback.setMethodCallHandler(_onPlaybackCall);
     // 문서를 고른 순간 알려 온다 — 글이 오기 전에 칸부터 세우려고
     _fileMethod.setMethodCallHandler(_onFileCall);
@@ -1245,6 +1246,28 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
         Timer(const Duration(seconds: 2), () => _persistProgress());
   }
 
+  /// 폰을 깨워 둘지 — 엔진이 정한다([NarrationEngine.needsAwake]).
+  ///
+  ///  · 깨어야 하면 알림을 세우고 절전 잠금을 쥔다.
+  ///  · 세워 두었고 더 만들 문장도 없으면 알림은 두고 잠금만 놓는다.
+  ///    다시 PLAY 를 누를 수 있게 알림은 남긴다.
+  ///  · 끝까지 읽었으면 알림째 내린다.
+  void _onAwakeChanged(bool awake) {
+    if (awake) {
+      final i = _engine.currentIndex;
+      final items = _engine.items;
+      final item = i >= 0 && i < items.length ? items[i] : null;
+      _playback.invokeMethod('start', {
+        'text': item?.text ?? 'Getting ready to read…',
+        'progress': item == null ? '' : '${i + 1}/${_engine.total}',
+      }).catchError((_) => null);
+    } else if (_engine.isRunning) {
+      _playback.invokeMethod('sleep').catchError((_) => null);
+    } else {
+      _playback.invokeMethod('stop').catchError((_) => null);
+    }
+  }
+
   /// 문서를 고른 그 순간. 글은 아직 오는 중이다.
   Future<dynamic> _onFileCall(MethodCall call) async {
     if (call.method != 'documentPicked') return null;
@@ -1690,6 +1713,13 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
     _addSource(kind: SourceKind.clipboard, text: t);
   }
 
+  /// 엔진이 이 글을 물고 있으면 세우고 알림과 절전 잠금을 내린다.
+  Future<void> _releaseIfCurrent(String id) async {
+    if (_engine.sourceId != id) return;
+    await _engine.park();
+    await _playback.invokeMethod('stop').catchError((_) => null);
+  }
+
   /// x 버튼 → 확인 팝업 → 완전 삭제
   Future<void> _confirmDelete(SourceItem item) async {
     final ok = await _confirmDialog(
@@ -1705,6 +1735,10 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
       ),
     );
     if (ok != true) return;
+
+    // 지금 읽고 있는 글이면 먼저 멈추고 알림도 내린다. 그냥 지우면
+    // 재생기는 계속 소리를 내고, 일꾼은 지운 폴더에 파일을 쓰려 한다.
+    await _releaseIfCurrent(item.id);
 
     // 대기열·합성해 둔 음성 파일·재생 위치까지 전부 없앤다
     await _engine.dropSource(item.id);
@@ -1756,7 +1790,7 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
 
     // 지금 읽고 있는 글이면 먼저 멈춘다 — 재생기가 물고 있는 파일을
     // 발밑에서 지우는 꼴이 된다.
-    if (_engine.sourceId == item.id) await _engine.park();
+    await _releaseIfCurrent(item.id);
     await _engine.dropSource(item.id);
     _engine.resumeAfterCleanup();
 
@@ -1888,11 +1922,8 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
       if (short.isNotEmpty) _shortController.clear();
     });
     _jumpToCurrent();
-    await _playback.invokeMethod('start', {
-      'text': 'Getting ready to read…',
-      'progress': '',
-    }).catchError((_) => null);
 
+    // 알림과 절전 잠금은 엔진이 읽기 시작하면서 [_onAwakeChanged] 로 세운다
     if (short.isNotEmpty) {
       // 단문은 목록에 없는 일회성이므로 이어듣기 기록을 남기지 않는다
       await _engine.start(text, sourceId: _shortSourceId);
@@ -1909,7 +1940,7 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
   static const _shortSourceId = 'short';
 
   Future<void> _stop() async {
-    // 진행 위치를 먼저 남기고 멈춘다 (음성 파일은 현재 위치 주변만 보관)
+    // 진행 위치를 먼저 남기고 멈춘다 (만들어둔 음성은 그대로 둔다)
     _persistProgress();
     await _engine.stop();
     _persistProgress(); // 보관 후 남은 파일 경로로 갱신

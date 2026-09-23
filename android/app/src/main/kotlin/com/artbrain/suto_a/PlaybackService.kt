@@ -22,6 +22,7 @@ class PlaybackService : Service() {
         const val ACTION_START = "com.artbrain.suto_a.START"
         const val ACTION_UPDATE = "com.artbrain.suto_a.UPDATE"
         const val ACTION_STOP = "com.artbrain.suto_a.STOP"
+        const val ACTION_SLEEP = "com.artbrain.suto_a.SLEEP"
         const val EXTRA_TEXT = "text"
         const val EXTRA_PROGRESS = "progress"
 
@@ -33,6 +34,10 @@ class PlaybackService : Service() {
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+
+    /** 지금 알림에 적힌 것. SLEEP 은 글을 싣지 않고 오므로 이것을 다시 쓴다. */
+    private var lastText = "읽는 중"
+    private var lastProgress = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -48,11 +53,20 @@ class PlaybackService : Service() {
                 stopSelfSafely()
                 return START_NOT_STICKY
             }
+            // 세워 두었고 더 만들 문장도 없다. 알림은 두고(다시 누를 수 있게)
+            // CPU 를 놓아 준다. startForegroundService 로 왔으므로 알림은 다시 건다.
+            ACTION_SLEEP -> {
+                startForegroundCompat(buildNotification(lastText, lastProgress))
+                releaseWakeLock()
+            }
             else -> {
-                val text = intent?.getStringExtra(EXTRA_TEXT) ?: "읽는 중"
-                val progress = intent?.getStringExtra(EXTRA_PROGRESS) ?: ""
-                startForegroundCompat(buildNotification(text, progress))
-                acquireWakeLock()
+                lastText = intent?.getStringExtra(EXTRA_TEXT) ?: "읽는 중"
+                lastProgress = intent?.getStringExtra(EXTRA_PROGRESS) ?: ""
+                startForegroundCompat(buildNotification(lastText, lastProgress))
+                // 문장이 바뀔 때 오는 UPDATE 는 알림 글만 고친다. 잠금을 쥐고
+                // 놓는 것은 START 와 SLEEP 의 몫이다 — 세워 둔 채 자리를 옮길
+                // 때도 UPDATE 가 오는데, 그때 잠금을 다시 쥐면 놓을 사람이 없다.
+                if (intent?.action != ACTION_UPDATE) acquireWakeLock()
             }
         }
         return START_STICKY

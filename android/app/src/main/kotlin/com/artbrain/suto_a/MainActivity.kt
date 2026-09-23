@@ -103,6 +103,11 @@ class MainActivity : FlutterActivity() {
                         )
                         result.success(true)
                     }
+                    // 알림은 두고 절전 잠금만 놓는다 — 세워 두었고 더 만들 것도 없을 때
+                    "sleep" -> {
+                        sendServiceIntent(PlaybackService.ACTION_SLEEP, "", "")
+                        result.success(true)
+                    }
                     "stop" -> {
                         stopService(Intent(this, PlaybackService::class.java))
                         result.success(true)
@@ -126,13 +131,6 @@ class MainActivity : FlutterActivity() {
                 // pubspec 의 version 이 그대로 versionName 으로 들어간다
                 "version" -> result.success(
                     packageManager.getPackageInfo(packageName, 0).versionName
-                )
-
-                // 이 설치본을 가리키는 표. 다시 깔 때마다 값이 바뀐다.
-                // 꺼내 둔 음성 모델이 지금 앱의 것인지 가리는 데 쓴다.
-                "buildStamp" -> result.success(
-                    packageManager.getPackageInfo(packageName, 0)
-                        .lastUpdateTime.toString()
                 )
 
                 // 내려받은 APK 를 시스템 설치 화면에 넘긴다.

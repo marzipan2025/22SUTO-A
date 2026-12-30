@@ -47,7 +47,13 @@ class PlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        // 앱이 죽은 뒤 시스템이 서비스만 되살린 것이다. 읽어 줄 엔진이 없으므로
+        // 그대로 두면 빈 알림이 뜬 채 절전 잠금만 쥐고 있는다.
+        if (intent == null) {
+            stopSelfSafely()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_STOP -> {
                 onStopRequested?.invoke()
                 stopSelfSafely()
@@ -60,16 +66,19 @@ class PlaybackService : Service() {
                 releaseWakeLock()
             }
             else -> {
-                lastText = intent?.getStringExtra(EXTRA_TEXT) ?: "읽는 중"
-                lastProgress = intent?.getStringExtra(EXTRA_PROGRESS) ?: ""
+                lastText = intent.getStringExtra(EXTRA_TEXT) ?: "읽는 중"
+                lastProgress = intent.getStringExtra(EXTRA_PROGRESS) ?: ""
                 startForegroundCompat(buildNotification(lastText, lastProgress))
                 // 문장이 바뀔 때 오는 UPDATE 는 알림 글만 고친다. 잠금을 쥐고
                 // 놓는 것은 START 와 SLEEP 의 몫이다 — 세워 둔 채 자리를 옮길
                 // 때도 UPDATE 가 오는데, 그때 잠금을 다시 쥐면 놓을 사람이 없다.
-                if (intent?.action != ACTION_UPDATE) acquireWakeLock()
+                //
+                // 다만 이미 쥐고 있던 것이면 시한을 다시 늘린다. 세 시간 넘게
+                // 이어 들으면 시한이 다해, 화면이 꺼진 채로 합성이 멎었다.
+                if (intent.action != ACTION_UPDATE || wakeLock != null) acquireWakeLock()
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -155,12 +164,11 @@ class PlaybackService : Service() {
 
     // -------------------------------------------------------------- WakeLock
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "22SUTO-A::playback"
-        ).apply { acquire(3 * 60 * 60 * 1000L) } // 최대 3시간 안전장치
+        val lock = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "22SUTO-A::playback")
+            .apply { setReferenceCounted(false) } // 여러 번 쥐어도 한 번에 놓인다
+            .also { wakeLock = it }
+        lock.acquire(3 * 60 * 60 * 1000L) // 소식이 끊긴 지 3시간이면 저절로 놓는 안전장치
     }
 
     private fun releaseWakeLock() {

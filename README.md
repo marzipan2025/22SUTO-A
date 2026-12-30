@@ -143,4 +143,4 @@ python3 scripts/make_chars.py ~/Downloads/'SUTO-A asset'
 
 ## 라이선스
 
-- 코드: MIT · 모델: [OpenRAIL-M](https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE)
+- 코드: MIT · 모델: [OpenRAIL-M](https://huggingface.co/supertone-oss-archive/supertonic-3/blob/main/LICENSE)

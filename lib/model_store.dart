@@ -17,11 +17,16 @@ import 'package:path_provider/path_provider.dart';
 import 'package:suto_a/helper.dart' show logger;
 import 'package:suto_a/update_check.dart' show CancelToken, DownloadProgress;
 
-/// 모델이 사는 곳 — Hugging Face 의 Supertone/supertonic-3
-const modelRepo = 'Supertone/supertonic-3';
-const modelPageUrl = 'https://huggingface.co/$modelRepo';
-const _apiUrl = 'https://huggingface.co/api/models/$modelRepo?blobs=true';
-const _fileBase = 'https://huggingface.co/$modelRepo/resolve/main';
+/// 모델이 사는 곳 — Hugging Face. 앞엣것부터 묻고, 닿지 않으면 다음으로 간다.
+///
+/// 2026-07 에 Supertonic 개발이 끝나고 9월에 저장소가 보관소로 옮겨졌다.
+/// 공식 안내가 가리키는 곳은 보관소이고, 옛 자리는 아직 살아 있지만 언제
+/// 닫힐지 모른다. 두 곳의 파일은 지문까지 같다(2026-12-30 확인) — 그래서
+/// 자리를 옮겨도 이미 받아 둔 사람에게 '새 모델' 이라고 하지 않는다.
+const modelRepos = [
+  'supertone-oss-archive/supertonic-3',
+  'Supertone/supertonic-3',
+];
 
 /// 앱이 실제로 쓰는 파일들.
 ///
@@ -52,13 +57,16 @@ const modelFiles = <String>[
 /// 저장소 전체의 커밋 이름(sha)을 쓰지 않는 이유는, 읽어 보기 한 줄만
 /// 고쳐도 그 이름이 바뀌기 때문이다. 우리가 쓰는 파일들의 지문만 본다.
 class ModelManifest {
-  const ModelManifest(this.files, this.revision);
+  const ModelManifest(this.files, this.revision, {this.repo});
 
   /// 파일 이름 → (blob 이름, 바이트)
   final Map<String, ({String blob, int size})> files;
 
   /// 저장소의 커밋 이름. 사람에게 보여 줄 때만 쓴다.
   final String revision;
+
+  /// 이 지문을 알려 준 저장소. 받을 때도 같은 곳에서 받는다.
+  final String? repo;
 
   int get totalBytes =>
       files.values.fold<int>(0, (sum, f) => sum + f.size);
@@ -192,11 +200,20 @@ class ModelCheckFailed extends ModelStatus {
   const ModelCheckFailed();
 }
 
-/// 저장소에 지금 올라와 있는 지문을 묻는다.
+/// 저장소에 지금 올라와 있는 지문을 묻는다. 닿는 곳이 없으면 null.
 Future<ModelManifest?> fetchRemoteManifest() async {
+  for (final repo in modelRepos) {
+    final m = await _fetchManifestFrom(repo);
+    if (m != null) return m;
+  }
+  return null;
+}
+
+Future<ModelManifest?> _fetchManifestFrom(String repo) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
   try {
-    final req = await client.getUrl(Uri.parse(_apiUrl));
+    final req = await client.getUrl(
+        Uri.parse('https://huggingface.co/api/models/$repo?blobs=true'));
     final res = await req.close().timeout(const Duration(seconds: 20));
     if (res.statusCode != 200) {
       logger.w('모델 정보 확인 실패 (${res.statusCode})');
@@ -227,7 +244,7 @@ Future<ModelManifest?> fetchRemoteManifest() async {
       logger.w('모델 파일 목록이 달라졌다 (${files.length}/${modelFiles.length})');
       return null;
     }
-    return ModelManifest(files, json['sha']?.toString() ?? '');
+    return ModelManifest(files, json['sha']?.toString() ?? '', repo: repo);
   } catch (e) {
     logger.w('모델 확인 실패: $e');
     return null;
@@ -265,6 +282,10 @@ Future<void> downloadModel(
 }) async {
   final dir = await modelDir();
   final total = remote.totalBytes;
+  final base = 'https://huggingface.co/${remote.repo ?? modelRepos.first}'
+      '/resolve/main';
+  // 크기만 같고 속이 다른 판일 수 있다. 받아 둔 것의 지문을 알면 견준다.
+  final have = await localManifest();
 
   // 건너뛸 파일들의 몫도 진행률에 넣어야 눈금이 뒤로 가지 않는다
   var done = 0;
@@ -272,6 +293,8 @@ Future<void> downloadModel(
   for (final name in modelFiles) {
     final want = remote.files[name]!;
     final f = File('${dir.path}/$name');
+    final old = have?.files[name];
+    if (old != null && old.blob != want.blob) continue;
     if (f.existsSync()) {
       try {
         if (f.lengthSync() == want.size) {
@@ -309,7 +332,7 @@ Future<void> downloadModel(
         }
       }
 
-      final req = await client.getUrl(Uri.parse('$_fileBase/$name'));
+      final req = await client.getUrl(Uri.parse('$base/$name'));
       if (from > 0) req.headers.set(HttpHeaders.rangeHeader, 'bytes=$from-');
       final res = await req.close();
 
@@ -324,7 +347,9 @@ Future<void> downloadModel(
       final sink = partial.openWrite(
           mode: from > 0 ? FileMode.append : FileMode.write);
       try {
-        await for (final chunk in res) {
+        // 끊긴 줄 모르고 영영 기다리지 않는다. 받은 데까지는 남아 있어
+        // 다시 누르면 이어받는다.
+        await for (final chunk in res.timeout(const Duration(seconds: 30))) {
           if (cancel?.isCancelled ?? false) {
             throw const ModelDownloadCancelled();
           }

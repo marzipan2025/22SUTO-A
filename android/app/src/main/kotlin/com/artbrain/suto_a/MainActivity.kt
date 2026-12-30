@@ -192,20 +192,23 @@ class MainActivity : FlutterActivity() {
                 // 원본이 바뀌었나. 글은 받아 오지 않고 겉만 묻는다 — 빠르고 값이 없다.
                 "documentInfo" -> {
                     val uri = call.argument<String>("uri")?.let(Uri::parse)
-                    val meta = uri?.let { documentMeta(it) }
-                    if (meta == null) {
-                        // 원본이 지워졌거나 옮겨졌거나 권한이 풀렸다
-                        result.success(mapOf("ok" to false, "gone" to true))
-                    } else {
-                        result.success(
+                    // 드라이브 문서는 묻는 것만으로도 통신을 기다릴 수 있다.
+                    // 화면 그리는 스레드에서 물으면 그동안 앱이 얼어붙는다.
+                    Thread {
+                        val meta = uri?.let { documentMeta(it) }
+                        val response = if (meta == null) {
+                            // 원본이 지워졌거나 옮겨졌거나 권한이 풀렸다
+                            mapOf("ok" to false, "gone" to true)
+                        } else {
                             mapOf(
                                 "ok" to true,
                                 "name" to meta.name,
                                 "modified" to meta.modified,
                                 "size" to meta.size,
                             )
-                        )
-                    }
+                        }
+                        runOnUiThread { result.success(response) }
+                    }.start()
                 }
 
                 // 원본에서 글을 다시 뽑아 온다

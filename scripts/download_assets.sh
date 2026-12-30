@@ -2,7 +2,7 @@
 # Supertonic 3 모델 파일을 Hugging Face에서 내려받아 assets/에 넣는다 (~400MB).
 set -e
 cd "$(dirname "$0")/.."
-BASE="https://huggingface.co/Supertone/supertonic-3/resolve/main"
+BASE="https://huggingface.co/supertone-oss-archive/supertonic-3/resolve/main"
 mkdir -p assets/onnx assets/voice_styles
 
 for f in duration_predictor.onnx text_encoder.onnx vector_estimator.onnx vocoder.onnx tts.json unicode_indexer.json; do

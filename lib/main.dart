@@ -508,7 +508,8 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
     _settings.lang = 'auto';
     _applySettingsToEngine();
 
-    _sources = await loadSources();
+    final saved = await loadSources();
+    _sources = saved ?? [];
     // 앱을 켰을 때의 기본 선택은 '맨 나중에 추가한 것'
     _selectedId = _sources.isNotEmpty ? _sources.last.id : null;
 
@@ -521,9 +522,12 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
     // 파일이 수천 개까지 늘고, 크기를 재는 데만 몇 초가 걸린다. 그동안 첫
     // 화면이 멈춰 있었다. 급한 일이 아니니 뒤에서 하고, 끝나면 띠를 그린다.
     unawaited(() async {
-      await NarrationEngine.pruneVoice(
-        liveIds: _sources.map((s) => s.id).toList(),
-      );
+      // 목록을 못 읽었으면 치우지 않는다 — 무엇이 살아 있는 글인지 모른다.
+      if (saved != null && !await hasBrokenSources()) {
+        await NarrationEngine.pruneVoice(
+          liveIds: _sources.map((s) => s.id).toList(),
+        );
+      }
       if (mounted) await _refreshMade();
     }());
     // 모델을 읽는 동안에는 화면이 그려지지 않는다. 첫 그림이 나온 뒤에
@@ -859,6 +863,13 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
     Future<void> clear() async {
       if (!await confirm()) return;
 
+      // 읽고 있는 글이 있으면 먼저 놓는다. 발밑의 폴더를 지우면 그 뒤로
+      // 만드는 문장이 모두 쓸 곳을 잃고 실패한다.
+      final reading = _engine.sourceId;
+      if (reading != null) {
+        await _releaseIfCurrent(reading);
+        await _engine.dropSource(reading);
+      }
       await NarrationEngine.clearVoice();
       _engine.resumeAfterCleanup();
 
@@ -1186,11 +1197,6 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
   }
 
   void _applySettingsToEngine() {
-    // 목소리를 바꾸면 얼굴도 곧바로 따라와야 한다. 이 값은 '마지막으로 들린
-    // 목소리' 인데, 지금 고른 것이 다음에 들릴 목소리다. 읽는 중이라면
-    // 화면은 재생 중인 문장의 목소리를 그대로 보여 주므로 흔들리지 않는다.
-    _settings.lastVoice = _settings.voice;
-
     // 돌려주는 값(바뀐 설정이 몇 번째 문장부터 먹는지)은 이제 쓰지 않는다.
     // 그 안내를 화면에서 뺐다.
     _engine.setParams(
@@ -1206,8 +1212,6 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 500), () {
       saveSettings(_settings);
-      // 설정이 바뀌면 쓸 수 있는 음성도 달라진다 — 띠를 다시 잰다
-      unawaited(_refreshMade());
     });
   }
 
@@ -1505,6 +1509,10 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
   /// 아무 일도 일어나지 않으면 눌린 것인지 알 수 없다. 이름이 먼저 서 있으면
   /// 무엇을 가져오는 중인지 보이고, 글이 오면 그 자리가 채워진다.
   void _beginDocument(String name) {
+    // 네이티브와 이어져 있다는 뜻이다. 구글 문서는 몇 초씩 걸리므로, 답이
+    // 끊긴 것으로 보고 단추를 되살리면 그 사이에 또 고를 수 있게 되어
+    // 두 문서의 글이 서로 뒤바뀐다.
+    _pickWatchdog?.cancel();
     final item = SourceItem(
       id: SourceItem.newId(),
       kind: SourceKind.file,
@@ -2280,11 +2288,22 @@ class _TTSPageState extends State<TTSPage> with WidgetsBindingObserver {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheet) {
           void update(VoidCallback change) {
+            final before = _sheet.voice;
             change();
             _sheet.clamp();
             // 임시본을 만지는 중이면 엔진에도 저장소에도 옮기지 않는다.
             // CONFIRM 을 눌러야 비로소 그 문장 하나에 쓰인다.
             if (_draft == null) {
+              // 목소리를 바꾸면 얼굴도 곧바로 따라와야 한다. 이 값은 '마지막으로
+              // 들린 목소리' 인데, 지금 고른 것이 다음에 들릴 목소리다. 읽는
+              // 중이라면 화면은 재생 중인 문장의 목소리를 그대로 보여 주므로
+              // 흔들리지 않는다.
+              //
+              // **바꿨을 때만** 적는다. 켤 때마다 적으면 저장해 둔 '마지막으로
+              // 들린 목소리' 가 읽자마자 지워져, 첫 화면에 엉뚱한 얼굴이 선다.
+              if (before != _settings.voice) {
+                _settings.lastVoice = _settings.voice;
+              }
               _applySettingsToEngine();
               _scheduleSave();
             }

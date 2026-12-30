@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
 import 'package:suto_a/helper.dart';
+import 'package:suto_a/safe_write.dart';
 import 'package:suto_a/sentence_splitter.dart';
 
 /// 소스가 어디서 왔는지
@@ -114,13 +115,18 @@ Future<File> _storeFile() async {
   return File('${dir.path}/sources.json');
 }
 
-/// 저장해 둔 목록을 불러온다. 파일이 없거나 깨졌으면 빈 목록.
-Future<List<SourceItem>> loadSources() async {
+/// 저장해 둔 목록을 불러온다. 파일이 없으면 빈 목록, **깨졌으면 null.**
+///
+/// 둘을 가려야 한다. 켤 때 '목록에 없는 글의 음성' 을 치우는데, 못 읽은 것을
+/// 빈 목록으로 알면 만들어둔 음성을 통째로 지운다.
+Future<List<SourceItem>?> loadSources() async {
+  File? broken;
   try {
     final f = await _storeFile();
     if (!await f.exists()) return [];
+    broken = f;
     final raw = jsonDecode(await f.readAsString());
-    if (raw is! List) return [];
+    if (raw is! List) throw const FormatException('목록이 아니다');
     return raw
         .whereType<Map>()
         .map((m) => SourceItem.fromJson(m.map((k, v) => MapEntry('$k', v))))
@@ -128,14 +134,29 @@ Future<List<SourceItem>> loadSources() async {
         .toList();
   } catch (e, st) {
     logger.e('소스 목록 불러오기 실패', error: e, stackTrace: st);
-    return [];
+    // 다음 저장이 덮어쓰기 전에 옆에 치워 둔다. 글은 건져 볼 수 있다.
+    try {
+      await broken?.rename('${broken.path}.broken');
+    } catch (_) {}
+    return null;
   }
 }
+
+/// 깨져서 치워 둔 옛 목록이 남아 있나.
+///
+/// 그동안은 '목록에 없는 글의 음성' 을 지우지 않는다. 다음에 켤 때는 목록이
+/// 멀쩡히 비어 있는 것으로 보여, 그때 옛 글의 음성이 모두 지워진다.
+Future<bool> hasBrokenSources() async =>
+    File('${(await _storeFile()).path}.broken').exists();
 
 Future<void> saveSources(List<SourceItem> items) async {
   try {
     final f = await _storeFile();
-    await f.writeAsString(jsonEncode(items.map((e) => e.toJson()).toList()));
+    await writeJsonSafely(f.path, [
+      // 받다 만 칸은 남기지 않는다
+      for (final e in items)
+        if (!e.loading) e.toJson(),
+    ]);
   } catch (e, st) {
     logger.e('소스 목록 저장 실패', error: e, stackTrace: st);
   }

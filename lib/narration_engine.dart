@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -62,7 +63,13 @@ class NarrationEngine extends ChangeNotifier {
   final Map<String, Style> _styleCache = {};
 
   List<SentenceItem> _items = [];
-  List<SentenceItem> get items => List.unmodifiable(_items);
+
+  /// 베끼지 않고 겉만 씌워 준다.
+  ///
+  /// 전에는 물을 때마다 목록을 통째로 베꼈다. 화면은 높이를 재느라 문장
+  /// 하나마다 이것을 부르므로, 긴 글에서는 한 번 그리는 데 '문장 수의 제곱'
+  /// 만큼 베끼고 있었다.
+  List<SentenceItem> get items => UnmodifiableListView(_items);
 
   // 현재 설정 — 읽는 중에도 바뀔 수 있다
   String _voice = 'M1';
@@ -213,8 +220,16 @@ class NarrationEngine extends ChangeNotifier {
   /// 깨어 있는다 — 멈춘 사이에 앞쪽을 채워 두라는 뜻이다. 세워 두었고 더
   /// 만들 것도 없으면 잠들어도 된다. 끝까지 읽었으면 물론이다.
   bool get needsAwake =>
-      _running &&
-      (!_userPaused || _synthesizingIndex >= 0 || _pickNext() != null);
+      _hasForced ||
+      (_running &&
+          (!_userPaused || _synthesizingIndex >= 0 || _pickNext() != null));
+
+  /// 손으로 다시 만들라고 이른 문장이 아직 남아 있나.
+  /// 끝까지 읽은 뒤에 이른 것이라도 만들어 놓아야 한다.
+  bool get _hasForced => _items.any((it) =>
+      it.forceVoice != null &&
+      (it.status == SentenceStatus.pending ||
+          it.status == SentenceStatus.synthesizing));
 
   void _updateAwake() {
     final a = needsAwake;
@@ -248,6 +263,19 @@ class NarrationEngine extends ChangeNotifier {
   /// (만드는 일의 양은 같다) 열이 빠질 틈이 생긴다. 다시 읽기 시작하면
   /// 곧바로 깨어 쉬지 않고 만든다.
   static const pausedBreather = Duration(seconds: 2);
+
+  /// 지금 살아 있는 일꾼의 세대. 없으면 -1.
+  int _workerGen = -1;
+
+  /// 일꾼이 있으면 깨우고, 없으면 세운다. 둘이 함께 도는 일은 없다.
+  void _ensureWorker() {
+    if (_workerGen == _generation) {
+      _wakeWorker();
+      return;
+    }
+    _workerGen = _generation;
+    unawaited(_worker(_generation));
+  }
 
   // ---------------------------------------------------------------- 초기화
   /// 앞쪽이 비었는지 이따금 들여다보는 눈. 글을 읽는 동안만 뜬다.
@@ -284,9 +312,8 @@ class NarrationEngine extends ChangeNotifier {
     if (!_running) {
       logger.w('앞쪽이 비어 일꾼을 다시 세운다 (문장 ${from + 1})');
       _running = true;
-      unawaited(_worker(_generation));
     }
-    _wakeWorker(); // 잠들어 있었다면 깨운다
+    _ensureWorker(); // 잠들어 있었다면 깨운다
     unawaited(_pump(_generation));
   }
 
@@ -305,10 +332,25 @@ class NarrationEngine extends ChangeNotifier {
       rethrow;
     }
     _setStatus('Ready');
+    _listenPlayer();
+  }
 
+  /// 시험할 때 모델 없이 엔진을 세운다. 모델은 폰에서만 돌므로, 재생과 합성이
+  /// 맞물리는 순서를 확인하려면 만드는 쪽을 가짜로 끼워야 한다.
+  @visibleForTesting
+  void attachForTest(TextToSpeech tts, Style style) {
+    _tts = tts;
+    for (final v in voices) {
+      _styleCache[v] = style;
+    }
+    _listenPlayer();
+  }
+
+  void _listenPlayer() {
     player.sequenceStateStream.listen(_onSequenceState);
+    player.playingStream.listen(_onPlayingChanged);
     player.processingStateStream.listen((s) {
-      if (s != ProcessingState.completed) return;
+      if (s != ProcessingState.completed || _moving > 0) return;
       if (_playlistEnd >= _items.length) {
         _finish();
       } else {
@@ -316,6 +358,59 @@ class NarrationEngine extends ChangeNotifier {
         _setStatus('Making the next sentence…');
       }
     });
+  }
+
+  /// 우리가 시키지 않았는데 재생기가 멎었다 — 전화가 왔거나, 이어폰이
+  /// 빠졌거나, 다른 앱이 소리를 가져갔다. 이때 참이 된다.
+  bool _interrupted = false;
+
+  /// 우리가 소리를 내라고 해 둔 상태인가. 재생기를 돌리고 세우는 자리마다
+  /// **먼저** 고쳐 적는다. 이것이 참인데 재생기가 멎었다면 우리가 한 일이
+  /// 아니다.
+  bool _wantSound = false;
+
+  /// 자리를 옮기느라 재생목록을 비우는 중이다.
+  int _moving = 0;
+
+  /// 재생기가 스스로 멎고 다시 도는 것을 화면과 맞춘다.
+  ///
+  /// 전에는 듣지 않았다. 그래서 이어폰을 뽑으면 소리는 멎었는데 단추에는
+  /// PAUSE 라고 적혀 있어 두 번 눌러야 다시 들렸고, 엔진은 여전히 읽는 중인
+  /// 줄 알고 절전 잠금을 쥐고 있었다.
+  ///
+  /// 우리가 세운 것인지는 [_wantSound] 로만 가린다. 문장이 끊겼는지
+  /// ([_stalled])로 짐작하면, 다음 문장으로 넘어가는 찰나에 자리를 옮길 때
+  /// 우리가 세운 것을 남이 세운 줄 알고 멈춘 채로 남는다.
+  void _onPlayingChanged(bool playing) {
+    if (playing != player.playing) return; // 뒤늦게 온 알림
+    if (playing) {
+      if (!_interrupted) return;
+      // 전화가 끝나 재생기가 스스로 이어 읽는다
+      _interrupted = false;
+      _userPaused = false;
+      _wantSound = true;
+    } else {
+      if (!_running || !_wantSound) return;
+      _wantSound = false;
+      _interrupted = true;
+      _userPaused = true;
+    }
+    notifyListeners();
+    _updateAwake();
+    _wakeWorker();
+  }
+
+  /// 재생기를 돌린다. **끝나기를 기다리지 않는다.**
+  ///
+  /// [AudioPlayer.play] 는 이름과 달리 재생이 끝나거나 멈출 때 비로소
+  /// 돌아온다. 전에는 이것을 기다렸다. 그래서 첫 문장을 읽는 동안 만드는
+  /// 쪽이 통째로 멎어 다음 문장이 늦었고, 자리를 옮기면 재생목록을 쥔 채
+  /// 기다리느라 앞 소리가 끝날 때까지 꿈쩍하지 않았다.
+  void _play() {
+    _wantSound = true;
+    unawaited(player.play().catchError((Object e, StackTrace st) {
+      logger.e('재생 시작 실패', error: e, stackTrace: st);
+    }));
   }
 
   bool get modelsLoaded => _tts != null;
@@ -362,6 +457,7 @@ class NarrationEngine extends ChangeNotifier {
     final gen = ++_generation;
     _error = null;
     _userPaused = false;
+    _interrupted = false;
     _sourceId = sourceId;
 
     final cleaned = cleanText(text).trim();
@@ -394,7 +490,9 @@ class NarrationEngine extends ChangeNotifier {
       _items[i].status = SentenceStatus.done;
     }
 
-    _sessionDir = await _sessionDirFor(sourceId);
+    final dir = await _sessionDirFor(sourceId);
+    if (gen != _generation) return; // 그 사이에 다른 글로 넘어갔다
+    _sessionDir = dir;
 
     // 이미 만들어 둔 음성을 되찾는다. 이름만 보고 알아내므로 앱을 껐다 켠
     // 뒤에도 그대로 되찾는다 — 메모리에 표를 들고 있을 필요가 없다.
@@ -408,12 +506,18 @@ class NarrationEngine extends ChangeNotifier {
     _running = true;
     _stalled = true;
     _warmupTarget = sentences.length < warmupUnits ? sentences.length : warmupUnits;
-    _warmOk = false;
-    _setStatus('Making the first sentence…');
+    // 만들어 둔 것이 있으면 기다릴 것이 없다. 담기는 대로 소리를 낸다.
+    // 전에는 무언가를 **새로 만들어야만** 재생이 시작돼서, 다 만들어 둔 글을
+    // 열면 아무리 기다려도 소리가 나지 않았다.
+    _warmOk = _items
+        .skip(startAt)
+        .take(_warmupTarget)
+        .every((it) => it.status == SentenceStatus.ready);
+    if (!_warmOk) _setStatus('Making the first sentence…');
 
     _armWatchdog(true);
     _updateAwake();
-    unawaited(_worker(gen));
+    _ensureWorker();
     unawaited(_pump(gen));
   }
 
@@ -462,6 +566,7 @@ class NarrationEngine extends ChangeNotifier {
       _playlistEnd = 0;
       _playlistMap.clear();
       try {
+        _wantSound = false;
         await player.stop();
         await player.clearAudioSources();
       } catch (_) {}
@@ -520,22 +625,23 @@ class NarrationEngine extends ChangeNotifier {
   /// 보이고 한 번 더 누르게 된다.
   Future<void> pause() async {
     _userPaused = true;
+    _interrupted = false;
     notifyListeners();
     _updateAwake();
+    _wantSound = false;
     await player.pause();
   }
 
   Future<void> resume() async {
     _userPaused = false;
+    _interrupted = false;
     notifyListeners();
     _updateAwake();
     _wakeWorker(); // 쉬는 틈에 있었다면 곧바로 이어 만든다
     // 세워 둔 사이에 다음 문장이 다 만들어져 대기열에 들어와 있을 수 있다.
     // 그때는 재생기가 아직 그 자리에 서 있지 않으므로 밀어 준다.
     unawaited(_pump(_generation));
-    unawaited(player.play().catchError((Object e, StackTrace st) {
-      logger.e('재생 재개 실패', error: e, stackTrace: st);
-    }));
+    _play();
   }
 
   Future<void> skipNext() => seekToUnit(_currentIndex + 1);
@@ -600,7 +706,7 @@ class NarrationEngine extends ChangeNotifier {
       }
     });
     _updateAwake();
-    _wakeWorker();
+    _ensureWorker(); // 끝까지 읽은 뒤라 일꾼이 물러났을 수도 있다
     unawaited(_pump(_generation));
   }
 
@@ -613,10 +719,15 @@ class NarrationEngine extends ChangeNotifier {
     // 고른 지점부터 뒤쪽 정리:
     //  · 음성 파일이 남아 있으면 → 다시 재생할 수 있도록 '준비됨'으로
     //  · 파일이 없으면 → 새로 만들도록 '대기'로
+    //
+    // 폴더를 한 번만 훑는다. 문장마다 파일이 있나 물으면 긴 글에서는 누를
+    // 때마다 수천 번을 묻게 된다.
+    final onDisk = _filesOf(_sessionDir);
     for (var k = i; k < _items.length; k++) {
       final it = _items[k];
       if (it.status == SentenceStatus.synthesizing) continue;
-      if (it.filePath != null && File(it.filePath!).existsSync()) {
+      if (it.filePath != null &&
+          onDisk.contains(it.filePath!.split('/').last)) {
         if (it.status != SentenceStatus.ready) it.status = SentenceStatus.ready;
       } else {
         it.filePath = null;
@@ -644,29 +755,31 @@ class NarrationEngine extends ChangeNotifier {
 
     // 담는 일이 끝난 뒤에 비운다. 담기와 비우기가 겹치면 재생기의 순서와
     // 문장 번호표가 어긋나, 읽는 문장과 노란 칸이 서로 달라진다.
-    await _withPlaylist(() async {
-      _playlistGen++;
-      _playlistEnd = i;
-      _playlistMap.clear();
-      try {
-        await player.stop();
-        await player.clearAudioSources();
-      } catch (_) {}
-    });
+    _moving++;
+    try {
+      await _withPlaylist(() async {
+        _playlistGen++;
+        _playlistEnd = _currentIndex;
+        _playlistMap.clear();
+        try {
+          _wantSound = false;
+          await player.stop();
+          await player.clearAudioSources();
+        } catch (_) {}
+      });
+    } finally {
+      _moving--;
+    }
 
-    final wasFinished = !_running;
-    if (wasFinished) {
+    if (gen != _generation) return; // 비우는 사이에 멈췄거나 글이 바뀌었다
+
+    if (!_running) {
       _running = true;
-      final id = _sourceId;
-      if (_sessionDir == null && id != null) {
-        _sessionDir = await _sessionDirFor(id);
-      }
       _setStatus('Resuming…');
       _armWatchdog(true);
-      unawaited(_worker(_generation));
     }
     _updateAwake();
-    _wakeWorker();
+    _ensureWorker();
 
     notifyListeners();
     await _pump(gen);
@@ -695,87 +808,135 @@ class NarrationEngine extends ChangeNotifier {
     return null;
   }
 
+  /// 만들고 있는 이 문장이 이제 필요 없어졌나.
+  ///
+  ///  · 다른 글로 넘어갔거나 멈췄다.
+  ///  · 만드는 사이에 다른 설정으로 다시 만들라고 일렀다.
+  ///  · 자리를 옮겼는데 옮긴 자리가 아직 없다 — 사람이 거기서 기다린다.
+  bool _isObsolete(int gen, int i) {
+    if (gen != _generation) return true;
+    if (_items[i].status != SentenceStatus.synthesizing) return true;
+    return _stalled &&
+        i != _currentIndex &&
+        _items[i].forceVoice == null &&
+        isWaitingHere;
+  }
+
   Future<void> _worker(int gen) async {
-    while (gen == _generation && _running) {
-      final i = _pickNext();
-      if (i == null) {
-        // 다 만들었다. 세워 둔 상태면 이제 잠들어도 된다.
-        _updateAwake();
-        await _nap();
-        continue;
+    try {
+      // 끝까지 읽은 뒤에도 다시 만들라고 이른 것은 마저 만든다
+      while (gen == _generation && (_running || _hasForced)) {
+        final i = _pickNext();
+        if (i == null) {
+          // 다 만들었다. 세워 둔 상태면 이제 잠들어도 된다.
+          _updateAwake();
+          await _nap();
+          continue;
+        }
+        await _makeOne(gen, i);
+        if (gen != _generation) return;
+
+        await _pump(gen);
+        await _checkWarmup(gen);
+        await _checkStorage(gen);
+
+        if (_userPaused && _running && gen == _generation) {
+          await _nap(pausedBreather);
+        }
       }
+      if (gen == _generation) _updateAwake();
+    } finally {
+      if (_workerGen == gen) _workerGen = -1;
+    }
+  }
 
-      // 매번 최신 설정을 읽는다 → 읽는 중에 바꿔도 곧바로 반영.
-      // 이름에도 이때 읽은 값을 담는다 — 만드는 사이에 설정이 또 바뀌어도
-      // 파일 이름과 실제 소리가 어긋나지 않는다.
-      // 손으로 다시 만들라고 이른 문장이면 그때 고른 설정을 쓴다.
-      final forced = _items[i];
-      final voice = forced.forceVoice ?? _voice;
-      final speed = forced.forceSpeed ?? _speed;
-      final steps = forced.forceSteps ?? _steps;
-      final lang = _lang;
-      final signature = '$voice|$lang|${speed.toStringAsFixed(2)}|$steps';
+  /// 문장 하나를 만들어 파일로 남긴다.
+  Future<void> _makeOne(int gen, int i) async {
+    final item = _items[i];
+    final dir = _sessionDir;
+    if (dir == null) {
+      item.status = SentenceStatus.failed;
+      return;
+    }
 
-      final item = _items[i];
-      item.status = SentenceStatus.synthesizing;
-      _synthesizingIndex = i;
+    // 매번 최신 설정을 읽는다 → 읽는 중에 바꿔도 곧바로 반영.
+    // 이름에도 이때 읽은 값을 담는다 — 만드는 사이에 설정이 또 바뀌어도
+    // 파일 이름과 실제 소리가 어긋나지 않는다.
+    // 손으로 다시 만들라고 이른 문장이면 그때 고른 설정을 쓴다.
+    final voice = item.forceVoice ?? _voice;
+    final speed = item.forceSpeed ?? _speed;
+    final steps = item.forceSteps ?? _steps;
+    final lang = _lang;
+    final signature =
+        signatureOf(voice: voice, lang: lang, speed: speed, steps: steps);
 
-      notifyListeners();
+    item.status = SentenceStatus.synthesizing;
+    _synthesizingIndex = i;
+    notifyListeners();
 
-      try {
-        final dir = _sessionDir;
-        if (dir == null) return;
-        final style = await _style(voice);
+    try {
+      final style = await _style(voice);
 
-        // 어디서 시간이 걸리는지 확인할 수 있도록 구간별로 측정한다
-        final t0 = DateTime.now();
-        final result =
-            await _tts!.call(item.text, lang, style, steps, speed: speed);
-        if (gen != _generation) return;
-        final t1 = DateTime.now();
+      // 어디서 시간이 걸리는지 확인할 수 있도록 구간별로 측정한다
+      final t0 = DateTime.now();
+      final result = await _tts!.call(item.text, lang, style, steps,
+          speed: speed, cancelled: () => _isObsolete(gen, i));
+      // 여기까지 왔으면 자리를 옮겼더라도 다 만든 것이니 남긴다.
+      // 글이 바뀌었거나 다른 설정으로 다시 이른 것만 버린다.
+      if (gen != _generation || item.status != SentenceStatus.synthesizing) {
+        return;
+      }
+      final t1 = DateTime.now();
 
-        final wav = result.wav;
-        final path =
-            '${dir.path}/${voiceFileName(i, item.text, voice, signature)}';
-        await writeWavFile(path, wav, _tts!.sampleRate);
-        if (gen != _generation) return;
-        final t2 = DateTime.now();
+      final wav = result.wav;
+      final path =
+          '${dir.path}/${voiceFileName(i, item.text, voice, signature)}';
+      await writeWavFile(path, wav, _tts!.sampleRate);
+      if (gen != _generation) return;
+      if (item.status != SentenceStatus.synthesizing) {
+        // 쓰는 그 짧은 사이에 다시 만들라고 일렀다. 옛것이 남아 있으면
+        // 다음에 열 때 그쪽이 먼저 뽑힌다.
+        try {
+          File(path).deleteSync();
+        } catch (_) {}
+        return;
+      }
+      final t2 = DateTime.now();
 
-        final audioMs = wav.length * 1000 ~/ _tts!.sampleRate;
-        final inferMs = t1.difference(t0).inMilliseconds;
-        final writeMs = t2.difference(t1).inMilliseconds;
-        logger.i('#${i + 1} ${item.text.length}자 · 추론 ${inferMs}ms · '
-            '저장 ${writeMs}ms · 음성 ${audioMs}ms · '
-            '실시간대비 ${((inferMs + writeMs) / audioMs).toStringAsFixed(2)}배');
+      final audioMs = wav.length * 1000 ~/ _tts!.sampleRate;
+      final inferMs = t1.difference(t0).inMilliseconds;
+      final writeMs = t2.difference(t1).inMilliseconds;
+      logger.i('#${i + 1} ${item.text.length}자 · 추론 ${inferMs}ms · '
+          '저장 ${writeMs}ms · 음성 ${audioMs}ms · '
+          '실시간대비 ${((inferMs + writeMs) / audioMs).toStringAsFixed(2)}배');
 
-        // 만드는 사이에 사용자가 다른 곳으로 건너뛰었을 수 있다
-        if (item.status == SentenceStatus.synthesizing) {
-          item.filePath = path;
-          item.voice = voice;
-          // 방금 기계를 돌려 뽑은 목소리다. 디스크에서 되찾은 것과는 다르다.
-          _lastMadeVoice = voice;
-          item.status = SentenceStatus.ready;
-          // 한 번 쓰고 비운다. 파일이 하나뿐이라 다음에도 이것이 뽑힌다.
-          item.forceVoice = null;
-          item.forceSpeed = null;
-          item.forceSteps = null;
-        }
-      } catch (e, st) {
-        logger.e('문장 $i 합성 실패', error: e, stackTrace: st);
-        _error = '$e';
-        if (item.status == SentenceStatus.synthesizing) {
-          item.status = SentenceStatus.failed;
-        }
-      } finally {
+      item.filePath = path;
+      item.voice = voice;
+      // 방금 기계를 돌려 뽑은 목소리다. 디스크에서 되찾은 것과는 다르다.
+      _lastMadeVoice = voice;
+      item.status = SentenceStatus.ready;
+      // 한 번 쓰고 비운다. 파일이 하나뿐이라 다음에도 이것이 뽑힌다.
+      item.forceVoice = null;
+      item.forceSpeed = null;
+      item.forceSteps = null;
+    } on SynthCancelled {
+      // 만들다 만 것은 도로 대기로. 차례가 오면 처음부터 만든다.
+      if (gen == _generation && item.status == SentenceStatus.synthesizing) {
+        item.status = SentenceStatus.pending;
+      }
+    } catch (e, st) {
+      if (gen != _generation) return; // 이미 떠난 글의 일이다
+      logger.e('문장 $i 합성 실패', error: e, stackTrace: st);
+      _error = '$e';
+      if (item.status == SentenceStatus.synthesizing) {
+        item.status = SentenceStatus.failed;
+      }
+    } finally {
+      // 옛 글의 일꾼이 뒤늦게 끝나며 새 글의 표시를 지우면 안 된다
+      if (gen == _generation) {
         _synthesizingIndex = -1;
         notifyListeners();
       }
-
-      await _pump(gen);
-      await _checkWarmup(gen);
-      await _checkStorage(gen);
-
-      if (_userPaused && gen == _generation) await _nap(pausedBreather);
     }
   }
 
@@ -817,29 +978,24 @@ class NarrationEngine extends ChangeNotifier {
 
     if (done >= _warmupTarget || _pickNext() == null) {
       _warmOk = true;
-      await _startPlaybackIfReady(gen);
+      _startPlaybackIfReady(gen);
     } else {
       _setStatus('Making the first sentence… ($done/$_warmupTarget)');
     }
   }
 
-  Future<void> _startPlaybackIfReady(int gen) async {
+  void _startPlaybackIfReady(int gen) {
     if (!_warmOk || gen != _generation) return;
     // 손수 세워 둔 것은 그대로 둔다. 자리만 옮기고 서 있는다.
     if (_userPaused) return;
     if (player.sequence.isEmpty || player.playing) return;
-    try {
-      _stalled = false;
-      await player.play();
-      if (gen != _generation) return;
-      if (_playlistMap.isNotEmpty) {
-        final at = player.currentIndex ?? 0;
-        if (at >= 0 && at < _playlistMap.length) _markPlaying(_playlistMap[at]);
-      }
-      _setStatus(statusPlaying);
-    } catch (e, st) {
-      logger.e('재생 시작 실패', error: e, stackTrace: st);
+    _stalled = false;
+    _play();
+    if (_playlistMap.isNotEmpty) {
+      final at = player.currentIndex ?? 0;
+      if (at >= 0 && at < _playlistMap.length) _markPlaying(_playlistMap[at]);
     }
+    _setStatus(statusPlaying);
   }
 
   /// 준비된 문장을 순서대로 재생목록에 밀어 넣는다.
@@ -875,6 +1031,18 @@ class NarrationEngine extends ChangeNotifier {
     } finally {
       _pumping = false;
     }
+    if (gen == _generation) _finishIfDrained();
+  }
+
+  /// 더 담을 것도, 나고 있는 소리도 없으면 끝낸다.
+  ///
+  /// 재생기가 '다 읽었다' 고 알려 온 뒤에야 마지막 문장이 **실패한** 것으로
+  /// 드러날 수 있다. 그때는 다시 알려 올 것이 없어 끝나지 않은 채로 서 있었다.
+  void _finishIfDrained() {
+    if (!_running || _playlistEnd < _items.length) return;
+    final silent = player.sequence.isEmpty ||
+        player.processingState == ProcessingState.completed;
+    if (silent && _stalled) _finish();
   }
 
   Future<void> _enqueue(int gen, int pg, SentenceItem item) async {
@@ -888,7 +1056,7 @@ class NarrationEngine extends ChangeNotifier {
           // 목록에는 넣되, 준비가 끝나기 전에는 재생을 시작하지 않는다
           await player.setAudioSources([source]);
           if (gen != _generation || pg != _playlistGen) return;
-          await _startPlaybackIfReady(gen);
+          _startPlaybackIfReady(gen);
         } else {
           _playlistMap.add(item.index);
           await player.addAudioSource(source);
@@ -898,8 +1066,7 @@ class NarrationEngine extends ChangeNotifier {
             // 손수 세워 둔 상태라면 자리만 잡아 두고 읽지는 않는다.
             _stalled = false;
             await player.seek(Duration.zero, index: _playlistMap.length - 1);
-            if (!_userPaused) await player.play();
-            if (gen != _generation || pg != _playlistGen) return;
+            if (!_userPaused) _play();
             // 알림이 오지 않을 수 있으므로 직접 맞춰 둔다
             _markPlaying(item.index);
           }
@@ -925,6 +1092,9 @@ class NarrationEngine extends ChangeNotifier {
   /// 번호표를 먼저 고치므로, 길이가 같다는 것은 곧 같은 목록을 보고
   /// 있다는 뜻이다.
   void _onSequenceState(SequenceState state) {
+    // 옮기는 중에 오는 것은 모두 떠나는 자리의 소식이다. 마침 다음 문장으로
+    // 넘어가는 참이었으면 길이가 같아 아래 거름망을 빠져나간다.
+    if (_moving > 0) return;
     if (state.sequence.length != _playlistMap.length) return;
     final at = state.currentIndex;
     if (at == null || at < 0 || at >= _playlistMap.length) return;
@@ -943,8 +1113,12 @@ class NarrationEngine extends ChangeNotifier {
     // 재생목록에 한 문장을 담을 때마다 재생기가 인덱스를 다시 알려 준다.
     // 자리가 그대로면 157개를 훑고 화면을 다시 그릴 이유가 없다 —
     // 한 번 건너뛸 때 이 알림이 서른 번 넘게 오기도 한다.
+    //
+    // 듣고 있는 문장을 다시 만들라고 이른 참이면 그 표시(대기·만드는 중)를
+    // 덮지 않는다. 덮으면 일꾼이 할 일로 보지 않아 영영 만들어지지 않는다.
+    final remaking = _items[index].forceVoice != null;
     if (_currentIndex == index &&
-        _items[index].status == SentenceStatus.playing) {
+        (remaking || _items[index].status == SentenceStatus.playing)) {
       _stalled = false;
       return;
     }
@@ -956,7 +1130,7 @@ class NarrationEngine extends ChangeNotifier {
             it.status == SentenceStatus.ready) {
           it.status = SentenceStatus.done;
         }
-      } else if (i == index) {
+      } else if (i == index && !remaking) {
         it.status = SentenceStatus.playing;
       }
     }
@@ -977,6 +1151,7 @@ class NarrationEngine extends ChangeNotifier {
     _wakeWorker();
     _updateAwake();
     for (final it in _items) {
+      if (it.forceVoice != null) continue; // 다시 만드는 중이다. 마저 만든다.
       if (it.status != SentenceStatus.failed) it.status = SentenceStatus.done;
     }
     final failed =
@@ -1075,6 +1250,11 @@ class NarrationEngine extends ChangeNotifier {
     return out;
   }
 
+  static Set<String> _filesOf(Directory? dir) {
+    if (dir == null || !dir.existsSync()) return const {};
+    return {for (final f in dir.listSync()) f.path.split('/').last};
+  }
+
   /// 그 문장에 쓸 파일 하나를 고른다.
   /// 지금 설정으로 만든 것이 있으면 그것을, 없으면 아무거나 — 있으면 쓴다.
   static String? _pickFileFor(Map<String, List<String>> byPrefix, int i,
@@ -1136,15 +1316,17 @@ class NarrationEngine extends ChangeNotifier {
     try {
       await _sweepLegacyCache();
 
-      final root = Directory(await _voiceRootPath());
-      if (!root.existsSync()) return;
-
+      final rootPath = await _voiceRootPath();
       final live = liveIds.toSet();
-      for (final entry in root.listSync()) {
-        if (entry is! Directory) continue;
-        if (live.contains(entry.path.split('/').last)) continue;
-        entry.deleteSync(recursive: true);
-      }
+      await Isolate.run(() {
+        final root = Directory(rootPath);
+        if (!root.existsSync()) return;
+        for (final entry in root.listSync()) {
+          if (entry is! Directory) continue;
+          if (live.contains(entry.path.split('/').last)) continue;
+          entry.deleteSync(recursive: true);
+        }
+      });
     } catch (e, st) {
       logger.e('음성 폴더 정리 실패', error: e, stackTrace: st);
     }
@@ -1202,23 +1384,22 @@ class NarrationEngine extends ChangeNotifier {
 
   /// 만들어둔 음성이 지금 몇 바이트인지
   static Future<int> voiceBytes() async {
-    final root = Directory(await _voiceRootPath());
-    if (!root.existsSync()) return 0;
-    return _dirBytes(root);
+    return _bytesAt(await _voiceRootPath());
   }
 
   /// 글 하나가 들고 있는 음성이 몇 바이트인지.
   /// 그 글의 곁차림에서 '얼마가 지워지는지' 를 적어 주는 데 쓴다.
   static Future<int> voiceBytesFor(String sourceId) async {
-    final dir = Directory('${await _voiceRootPath()}/$sourceId');
-    if (!dir.existsSync()) return 0;
-    return _dirBytes(dir);
+    return _bytesAt('${await _voiceRootPath()}/$sourceId');
   }
 
   /// 만들어둔 음성을 전부 버린다 (글은 남는다)
   static Future<void> clearVoice() async {
-    final root = Directory(await _voiceRootPath());
-    if (root.existsSync()) root.deleteSync(recursive: true);
+    final path = await _voiceRootPath();
+    await Isolate.run(() {
+      final root = Directory(path);
+      if (root.existsSync()) root.deleteSync(recursive: true);
+    });
   }
 
   /// 저장공간을 비웠으니 붉은 표시를 거둔다.
@@ -1229,7 +1410,13 @@ class NarrationEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 5GB 면 파일이 수천 개다. 크기를 하나씩 묻는 동안 화면이 멎지 않게
+  /// 딴 일꾼에게 맡긴다.
+  static Future<int> _bytesAt(String path) =>
+      Isolate.run(() => _dirBytes(Directory(path)));
+
   static int _dirBytes(Directory dir) {
+    if (!dir.existsSync()) return 0;
     var sum = 0;
     for (final f in dir.listSync(recursive: true)) {
       if (f is File) {

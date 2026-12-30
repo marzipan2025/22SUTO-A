@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
+import 'package:suto_a/safe_write.dart';
 
 /// 앱을 껐다 켜도 유지되는 설정.
 ///
@@ -88,8 +89,6 @@ Future<Settings> loadSettings() async {
 Future<void> saveSettings(Settings s) async {
   try {
     final f = await _settingsFile();
-    final tmp = File('${f.path}.tmp');
-    await tmp.writeAsString(jsonEncode(s.toJson()));
-    await tmp.rename(f.path);
+    await writeJsonSafely(f.path, s.toJson());
   } catch (_) {}
 }

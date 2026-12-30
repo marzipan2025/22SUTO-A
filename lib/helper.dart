@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart' show kDebugMode;
@@ -280,6 +281,13 @@ class Style {
   Style(this.ttl, this.dp, this.ttlShape, this.dpShape);
 }
 
+/// 만들던 문장이 더는 필요 없어져 중간에 그만뒀다.
+class SynthCancelled implements Exception {
+  const SynthCancelled();
+  @override
+  String toString() => 'Synthesis cancelled';
+}
+
 class TextToSpeech {
   final Map<String, dynamic> cfgs;
   final UnicodeProcessor textProcessor;
@@ -293,9 +301,14 @@ class TextToSpeech {
         chunkCompressFactor = cfgs['ttl']['chunk_compress_factor'],
         ldim = cfgs['ttl']['latent_dim'];
 
+  /// [cancelled] 가 참이 되면 다음 확산 단계에서 [SynthCancelled] 를 던진다.
+  /// 한 문장이 몇 초씩 걸리므로, 자리를 옮겼는데도 옛 문장을 끝까지 만들고
+  /// 있으면 그만큼 새 자리가 늦게 들린다.
   Future<({Float32List wav, double duration})> call(
       String text, String lang, Style style, int totalStep,
-      {double speed = 1.05, double silenceDuration = 0.3}) async {
+      {double speed = 1.05,
+      double silenceDuration = 0.3,
+      bool Function()? cancelled}) async {
     final maxLen = (lang == 'ko' || lang == 'ja') ? 120 : 300;
     final chunks = _chunkText(text, maxLen: maxLen);
 
@@ -306,7 +319,7 @@ class TextToSpeech {
     double durCat = 0;
     for (var i = 0; i < chunks.length; i++) {
       final result = await _infer([chunks[i]], [lang], style, totalStep,
-          speed: speed);
+          speed: speed, cancelled: cancelled);
       parts.add(result.wav);
       durCat += result.duration + (i > 0 ? silenceDuration : 0);
     }
@@ -334,11 +347,11 @@ class TextToSpeech {
   /// 목소리 텐서([Style])는 두고두고 쓰므로 건드리지 않는다.
   Future<({Float32List wav, double duration})> _infer(
       List<String> textList, List<String> langList, Style style, int totalStep,
-      {double speed = 1.05}) async {
+      {double speed = 1.05, bool Function()? cancelled}) async {
     final owned = <OrtValue>[];
     try {
       return await _inferOwned(
-          textList, langList, style, totalStep, speed, owned);
+          textList, langList, style, totalStep, speed, owned, cancelled);
     } finally {
       for (final v in owned) {
         try {
@@ -354,13 +367,24 @@ class TextToSpeech {
       Style style,
       int totalStep,
       double speed,
-      List<OrtValue> owned) async {
+      List<OrtValue> owned,
+      bool Function()? cancelled) async {
     Future<OrtValue> keep(Future<OrtValue> v) async {
       final t = await v;
       owned.add(t);
       return t;
     }
 
+    Future<void> drop(OrtValue v) async {
+      owned.remove(v);
+      await v.dispose();
+    }
+
+    void checkCancelled() {
+      if (cancelled?.call() ?? false) throw const SynthCancelled();
+    }
+
+    checkCancelled();
     final bsz = textList.length;
     final result = textProcessor.call(textList, langList);
 
@@ -429,22 +453,23 @@ class TextToSpeech {
     final totalStepTensor = await keep(
         _scalarToTensor(List.filled(bsz, totalStep.toDouble()), [bsz]));
 
-    // 잠재값을 평탄한 Float32List로 한 번만 만들어 두고 반복 사용한다.
+    // 잠재값은 처음 한 번만 네이티브로 보내고, 그 뒤로는 **네이티브에 둔 채**
+    // 앞 단계의 출력을 다음 단계의 입력으로 그대로 물린다.
     //
-    // 예전에는 단계마다 중첩 리스트(List<List<List<double>>>)를 만들고 풀기를
-    // 반복했는데, 원소 하나하나가 박싱되는 Dart 리스트라 폰에서 이 변환 비용이
-    // 모델 계산보다 훨씬 컸다. 평탄한 typed 배열을 쓰면 그 과정이 사라진다.
+    // 전에는 단계마다 값을 다트로 가져왔다가 똑같은 것을 도로 보냈다.
+    // 다트에서는 아무것도 하지 않으므로 오가는 값이 통째로 헛것이었다.
     final latentFlat = Float32List.fromList(_flattenList<double>(noisyLatent));
+    var latent = await keep(OrtValue.fromList(latentFlat, latentShape));
 
     // Denoising loop
     final loopStart = DateTime.now();
     for (var step = 0; step < totalStep; step++) {
-      final latentTensor = await OrtValue.fromList(latentFlat, latentShape);
-      final stepTensor =
-          await _scalarToTensor(List.filled(bsz, step.toDouble()), [bsz]);
+      checkCancelled();
+      final stepTensor = await keep(
+          _scalarToTensor(List.filled(bsz, step.toDouble()), [bsz]));
 
       final result = await vectorEstOrt.run({
-        'noisy_latent': latentTensor,
+        'noisy_latent': latent,
         'text_emb': textEncResult.values.first,
         'style_ttl': style.ttl,
         'text_mask': textMaskTensor,
@@ -452,31 +477,27 @@ class TextToSpeech {
         'total_step': totalStepTensor,
         'current_step': stepTensor,
       });
+      owned.addAll(result.values);
 
-      // 중첩 구조로 되돌리지 않고 평탄한 채로 받아 그대로 덮어쓴다
-      final denoised = await result.values.first.asFlattenedList();
-      latentFlat.setAll(0, denoised.cast<double>());
-
-      // 네이티브 메모리를 바로 돌려준다 (단계마다 쌓이면 GC 부담이 커진다)
-      await latentTensor.dispose();
-      await stepTensor.dispose();
-      for (final v in result.values) {
-        await v.dispose();
-      }
+      // 네이티브 메모리를 바로 돌려준다 (단계마다 쌓이면 부담이 커진다)
+      await drop(latent);
+      await drop(stepTensor);
+      latent = result.values.first;
     }
 
     final loopMs = DateTime.now().difference(loopStart).inMilliseconds;
 
+    checkCancelled();
     final vocStart = DateTime.now();
-    final finalLatent = await keep(OrtValue.fromList(latentFlat, latentShape));
-    final vocoderResult = await vocoderOrt.run({'latent': finalLatent});
+    final vocoderResult = await vocoderOrt.run({'latent': latent});
     owned.addAll(vocoderResult.values);
     final wavRaw = await vocoderResult.values.first.asFlattenedList();
-    // 숫자 하나하나가 따로 담기는 List<double> 대신 평탄한 배열로 받는다
-    final wav = Float32List(wavRaw.length);
-    for (var i = 0; i < wavRaw.length; i++) {
-      wav[i] = (wavRaw[i] as num).toDouble();
-    }
+    // 플러그인은 이미 평탄한 배열로 넘겨준다. 그때는 베끼지 않는다 —
+    // 수십만 개를 화면 그리는 스레드에서 하나씩 옮길 까닭이 없다.
+    final wav = wavRaw is Float32List
+        ? wavRaw
+        : Float32List.fromList(
+            [for (final v in wavRaw) (v as num).toDouble()]);
     final vocMs = DateTime.now().difference(vocStart).inMilliseconds;
 
     logger.i('  · 잠재값 ${latentFlat.length}개 · 준비 ${prepMs}ms · 확산 $totalStep단계 ${loopMs}ms '
@@ -662,30 +683,49 @@ Future<Map<String, dynamic>> _loadCfgs(String onnxDir) async {
   return json as Map<String, dynamic>;
 }
 
-/// 이 기기에서 쓸 수 있는 가장 빠른 실행 설정을 고른다.
-Future<OrtSessionOptions> _bestSessionOptions(OnnxRuntime ort) async {
-  var available = <OrtProvider>[];
-  try {
-    available = await ort.getAvailableProviders();
-  } catch (e) {
-    logger.w('실행 장치 목록을 읽지 못함: $e');
+/// 빠른 코어가 몇 개인지 — 코어마다의 최고 속도(kHz)를 보고 센다.
+///
+/// 제일 빠른 것의 80% 를 넘으면 빠른 코어로 친다. 하나뿐이어도 둘은 쓰고,
+/// 넷을 넘기지는 않는다(열). 알 수 없으면 둘.
+int fastCores(List<int> maxFreqs) {
+  if (maxFreqs.isEmpty) return 2;
+  final top = maxFreqs.reduce(math.max);
+  return maxFreqs.where((f) => f >= top * 0.8).length.clamp(2, 4);
+}
+
+List<int> _cpuMaxFreqs() {
+  final out = <int>[];
+  for (var i = 0; i < Platform.numberOfProcessors; i++) {
+    try {
+      final f = File('/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq');
+      out.add(int.parse(f.readAsStringSync().trim()));
+    } catch (_) {} // 막아 둔 기기도 있다
   }
+  return out;
+}
 
-  // 성능 코어 위주로. 너무 많이 쓰면 오히려 느려지고 발열이 심해진다.
-  final threads = Platform.numberOfProcessors.clamp(2, 6);
-
-  final providers = <OrtProvider>[];
-  if (available.contains(OrtProvider.XNNPACK)) {
-    providers.add(OrtProvider.XNNPACK); // ARM CPU에 최적화된 가속기
-  }
-  providers.add(OrtProvider.CPU); // 위가 안 되면 여기로 되돌아간다
-
-  logger.i('실행 장치: $providers · 스레드 $threads개 (사용 가능: $available)');
-
+/// 이 기기에서 가장 빠른 실행 설정을 고른다.
+///
+/// **빠른 코어 수만큼만 돌린다.** 한 연산을 코어들이 똑같이 나눠 갖고 모두
+/// 끝나야 다음으로 가므로, 느린 코어가 끼면 빠른 코어가 그것을 기다린다.
+///
+/// 10초짜리 문장을 6단계로 만드는 데 걸린 시간
+/// (Nothing A142 — 빠른 코어 2 + 느린 코어 6, 2026-12-30):
+///
+///   XNNPACK + 6스레드   8.4초   ← 전에 쓰던 것
+///   CPU 6스레드         7.6초
+///   CPU 3스레드         6.4초
+///   XNNPACK + 2스레드   6.4초
+///   CPU 2스레드         5.9초   ← 지금
+///
+/// XNNPACK 은 어느 쪽에서도 느려서 쓰지 않는다.
+OrtSessionOptions _bestSessionOptions() {
+  final threads = fastCores(_cpuMaxFreqs());
+  logger.i('스레드 $threads개');
   return OrtSessionOptions(
     intraOpNumThreads: threads,
     interOpNumThreads: 1,
-    providers: providers,
+    providers: [OrtProvider.CPU],
     useArena: true,
   );
 }
@@ -699,9 +739,7 @@ Future<Map<String, OrtSession>> _loadOnnxAll(String dir) async {
     'vocoder'
   ];
 
-  // 기본값은 단일 스레드 CPU라 폰에서 느리다.
-  // 코어 수만큼 병렬로 돌리고, 쓸 수 있으면 가속기(XNNPACK/NNAPI)를 얹는다.
-  final options = await _bestSessionOptions(ort);
+  final options = _bestSessionOptions();
 
   final sessions = await Future.wait(models.map((name) async {
     // 파일을 여는 [OnnxRuntime.createSession] 이라야 한다.
@@ -713,8 +751,8 @@ Future<Map<String, OrtSession>> _loadOnnxAll(String dir) async {
     try {
       return await ort.createSession(path, options: options);
     } catch (e) {
-      // 가속기를 못 쓰는 기기라면 기본 설정으로 되돌린다
-      logger.w('가속 설정 실패 → 기본 설정으로 재시도: $e');
+      // 이 설정을 못 받는 기기라면 기본 설정으로 되돌린다
+      logger.w('실행 설정 실패 → 기본 설정으로 재시도: $e');
       return await ort.createSession(path);
     }
   }));
@@ -734,10 +772,23 @@ List<double> _flattenToDouble(dynamic list) {
 
 /// 소리를 16bit 모노 WAV 로 쓴다.
 ///
-/// 화면을 그리는 스레드에서 돈다. 파일 쓰기는 기다리지 않고 넘겨, 쓰는
-/// 동안 화면이 멎지 않게 한다.
+/// 수십만 개를 하나씩 옮기는 일이라 화면 그리는 스레드에서 하면 문장마다
+/// 화면이 한 번씩 걸린다. 딴 일꾼에게 맡긴다.
 Future<void> writeWavFile(
-    String filename, Float32List audioData, int sampleRate) async {
+        String filename, Float32List audioData, int sampleRate) =>
+    Isolate.run(() => _writeWav(filename, audioData, sampleRate));
+
+/// **다 쓴 뒤에 제 이름을 붙인다.** 엔진은 이름만 보고 '만들어 둔 음성' 으로
+/// 되찾아 쓴다. 쓰다가 앱이 죽어 반쪽만 남은 파일이 제 이름을 달고 있으면,
+/// 그 문장은 다시 만들어지지 않고 영영 잘린 채로 읽힌다.
+void _writeWav(String filename, Float32List audioData, int sampleRate) {
+  final part = File('$filename.part');
+  part.writeAsBytesSync(wavBytes(audioData, sampleRate));
+  part.renameSync(filename);
+}
+
+/// 16bit 모노 WAV 한 벌
+Uint8List wavBytes(Float32List audioData, int sampleRate) {
   const numChannels = 1;
   const bitsPerSample = 16;
   final dataSize = audioData.length * 2;
@@ -766,5 +817,5 @@ Future<void> writeWavFile(
     samples.setInt16(i * 2, sample, Endian.little);
   }
 
-  await File(filename).writeAsBytes(bytes);
+  return bytes;
 }

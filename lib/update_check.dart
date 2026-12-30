@@ -164,7 +164,7 @@ Future<File> downloadApk(
     var received = 0;
     final sink = partial.openWrite();
     try {
-      await for (final chunk in res) {
+      await for (final chunk in res.timeout(const Duration(seconds: 30))) {
         if (cancel?.isCancelled ?? false) {
           throw const _Cancelled();
         }
